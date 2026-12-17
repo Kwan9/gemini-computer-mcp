@@ -1,0 +1,30 @@
+{
+  "name": "gemini-computer-mcp",
+  "version": "0.3.0",
+  "private": true,
+  "description": "Local MCP server that lets an MCP client (web Gemini via a bridge, or local clients via stdio) run PowerShell 7, Git Bash, WSL, agy and dsh on this Windows machine.",
+  "type": "module",
+  "bin": {
+    "gemini-computer-mcp": "src/server.js"
+  },
+  "scripts": {
+    "start": "node src/server.js --http",
+    "stdio": "node src/server.js --stdio",
+    "smoke": "node test/smoke.mjs",
+    "smoke:stdio": "node test/stdio-smoke.mjs",
+    "smoke:all": "node test/smoke.mjs --all",
+    "test:config": "node test/config-adjust.mjs",
+    "oauth:provision": "node src/oauth-cli.js provision",
+    "oauth:token": "node src/oauth-cli.js token",
+    "oauth:smoke": "node test/oauth-smoke.mjs",
+    "oauth:config-path": "node src/oauth-cli.js config-path"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.3.0",
+    "zod": "^3.25.0"
+  }
+}

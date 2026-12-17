@@ -1,0 +1,10 @@
+{
+  "clientId": "",
+  "clientSecret": "",
+  "clientName": "Gemini Computer MCP Provisioned CLI Client",
+  "scope": "mcp:tools",
+  "publicUrl": "",
+  "accessTokenTtlSec": 3600,
+  "refreshTokenTtlSec": 2592000,
+  "dcrEnabled": true
+}

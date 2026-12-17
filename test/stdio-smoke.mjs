@@ -1,0 +1,29 @@
+// Smoke test for the stdio MCP transport: spawns `node src/server.js --stdio` and talks MCP over stdin/stdout.
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { fileURLToPath } from 'node:url';
+
+const serverEntry = fileURLToPath(new URL('../src/server.js', import.meta.url));
+const transport = new StdioClientTransport({
+  command: process.execPath,
+  args: [serverEntry, '--stdio'],
+  cwd: fileURLToPath(new URL('..', import.meta.url)),
+  env: { ...process.env },
+  stderr: 'pipe',
+});
+transport.stderr?.on('data', (d) => process.stderr.write('[server stderr] ' + d));
+const client = new Client({ name: 'gcm-stdio-smoke', version: '0.1.0' });
+await client.connect(transport);
+const tools = await client.listTools();
+const names = tools.tools.map((t) => t.name);
+if (!names.includes('dsh') || !names.includes('pwsh')) throw new Error('missing tools: ' + names.join(','));
+const info = await client.callTool({ name: 'environment_info', arguments: {} });
+const infoText = info.content.map((c) => c.text).join('\n');
+console.log(infoText);
+if (!infoText.includes('dsh launcher: FOUND')) throw new Error('dsh launcher should be FOUND in stdio mode');
+const r = await client.callTool({ name: 'pwsh', arguments: { command: '"STDIO_OK"' } });
+const text = r.content.map((c) => c.text).join('\n');
+console.log(text);
+if (r.isError || !text.includes('STDIO_OK')) throw new Error('stdio pwsh call failed');
+await client.close();
+console.log('STDIO SMOKE TEST PASSED');
