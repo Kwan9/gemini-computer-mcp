@@ -34,17 +34,28 @@ function hashClientSecret(secret, saltHex) {
 }
 
 export function loadStore() {
+  let text;
   try {
-    const parsed = JSON.parse(fs.readFileSync(OAUTH_STORE_FILE, 'utf8'));
-    return {
-      version: 1,
-      clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
-      access_tokens: parsed.access_tokens && typeof parsed.access_tokens === 'object' ? parsed.access_tokens : {},
-      refresh_tokens: parsed.refresh_tokens && typeof parsed.refresh_tokens === 'object' ? parsed.refresh_tokens : {},
-    };
-  } catch {
-    return EMPTY_STORE();
+    text = fs.readFileSync(OAUTH_STORE_FILE, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return EMPTY_STORE(); // no store yet
+    throw new Error(`Cannot read OAuth store (${OAUTH_STORE_FILE}): ${err.message}`);
   }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    throw new Error(`Cannot parse OAuth store (${OAUTH_STORE_FILE}): ${err.message}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid OAuth store (${OAUTH_STORE_FILE}): top-level JSON value must be an object`);
+  }
+  return {
+    version: 1,
+    clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
+    access_tokens: parsed.access_tokens && typeof parsed.access_tokens === 'object' ? parsed.access_tokens : {},
+    refresh_tokens: parsed.refresh_tokens && typeof parsed.refresh_tokens === 'object' ? parsed.refresh_tokens : {},
+  };
 }
 
 export function saveStore(store) {
@@ -94,6 +105,10 @@ export function createClient({
 export function getClient(clientId) {
   if (typeof clientId !== 'string' || !clientId) return null;
   return loadStore().clients[clientId] || null;
+}
+
+export function countDynamicClients() {
+  return Object.values(loadStore().clients).filter((c) => c && !c.provisioned).length;
 }
 
 export function verifyClientSecret(client, secret) {
@@ -199,6 +214,36 @@ export function revokeToken(token, clientId) {
   return changed;
 }
 
+/** Remove every access/refresh token issued to any of the given client ids. */
+function revokeTokensForClients(store, clientIds) {
+  const ids = new Set(clientIds);
+  let changed = false;
+  for (const bucket of ['access_tokens', 'refresh_tokens']) {
+    for (const [key, record] of Object.entries(store[bucket])) {
+      if (record && ids.has(record.client_id)) {
+        delete store[bucket][key];
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/** Revoke every access and refresh token in the store (e.g. after rotating approvalPassword). */
+export function revokeAllTokens() {
+  const store = loadStore();
+  const counts = {
+    accessTokens: Object.keys(store.access_tokens).length,
+    refreshTokens: Object.keys(store.refresh_tokens).length,
+  };
+  if (counts.accessTokens > 0 || counts.refreshTokens > 0) {
+    store.access_tokens = {};
+    store.refresh_tokens = {};
+    saveStore(store);
+  }
+  return counts;
+}
+
 export function introspectToken(token) {
   if (typeof token !== 'string' || !token) return { active: false };
   const store = loadStore();
@@ -236,11 +281,13 @@ export function ensureProvisionedClient({ force = false } = {}) {
   const cfg = ensureOAuthConfig({ rotate: force });
   const store = loadStore();
   let changed = false;
+  const revokedClientIds = [];
 
   // Only one provisioned client may exist; drop stale ones from earlier configs.
   for (const [id, c] of Object.entries(store.clients)) {
     if (c && c.provisioned && id !== cfg.clientId) {
       delete store.clients[id];
+      revokedClientIds.push(id);
       changed = true;
     }
   }
@@ -253,6 +300,9 @@ export function ensureProvisionedClient({ force = false } = {}) {
     && verifyClientSecret(existing, cfg.clientSecret);
 
   if (!matchesExisting) {
+    // Credentials/name/scope/grant changed (or this is a new client): every token issued
+    // under the previous provisioned configuration must stop working immediately.
+    revokedClientIds.push(cfg.clientId);
     const salt = existing && existing.client_secret_salt
       ? existing.client_secret_salt
       : crypto.randomBytes(16).toString('hex');
@@ -271,6 +321,7 @@ export function ensureProvisionedClient({ force = false } = {}) {
     };
     changed = true;
   }
+  if (revokedClientIds.length > 0 && revokeTokensForClients(store, revokedClientIds)) changed = true;
   if (changed) saveStore(store);
 
   return {

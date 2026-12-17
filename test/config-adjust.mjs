@@ -54,6 +54,7 @@ const first = runModule("import { ensureOAuthConfig, OAUTH_ACCESS_TOKEN_TTL_SEC 
 ok(fs.existsSync(configFile), 'missing config/oauth/config.json is auto-created');
 ok(/^gcm_cli_/.test(first.clientId) && typeof first.clientSecret === 'string' && first.clientSecret.length >= 32, 'generated clientId + clientSecret are random-looking credentials');
 ok(first.scope === 'mcp:tools' && first.accessTokenTtlSec === 3600 && first.refreshTokenTtlSec === 2592000 && first.dcrEnabled === true, 'defaults: scope mcp:tools, TTL 3600/2592000, dcrEnabled true');
+ok(first.approvalPassword === '', 'defaults: browser consent is disabled until approvalPassword is set');
 ok(first.resolvedAccessTtl === 3600, 'config accessTokenTtlSec is used by the module TTL export');
 
 // 2) Template with empty credentials -> auto-filled by ensureOAuthConfig
@@ -72,6 +73,7 @@ const custom = {
   accessTokenTtlSec: 1800,
   refreshTokenTtlSec: 7200,
   dcrEnabled: false,
+  approvalPassword: 'custom-approval-passphrase-2026',
 };
 fs.writeFileSync(configFile, JSON.stringify(custom, null, 2));
 const second = runModule(
@@ -92,6 +94,7 @@ ok(JSON.stringify(second.storedGrants) === JSON.stringify(['client_credentials']
 ok(second.publicUrl === 'https://mcp.example.test', 'config publicUrl drives OAuth public URL / issuer');
 ok(second.dcrEnabled === false, 'config dcrEnabled=false disables DCR');
 ok(second.accessTtl === 1800 && second.refreshTtl === 7200, 'config TTL values drive OAuth token lifetimes');
+ok(second.cfg.approvalPassword === custom.approvalPassword, 'edited approvalPassword is loaded from config.json');
 ok(second.prov.tokenEndpoint === 'https://mcp.example.test/oauth/token' && second.prov.resource === 'https://mcp.example.test/mcp', 'token endpoint/resource derive from config publicUrl');
 
 // 4) Invalid config produces a clear error instead of silent fallback
@@ -100,6 +103,35 @@ const bad = spawnSync(process.execPath, ['--input-type=module', '-e', "import { 
   cwd: ROOT, env, encoding: 'utf8', windowsHide: true,
 });
 ok(bad.status !== 0 && /Invalid OAuth config/.test(bad.stderr), 'invalid config.json fails loudly with validation errors');
+fs.writeFileSync(configFile, JSON.stringify({ ...custom, approvalPassword: 'too-short' }));
+const badPass = spawnSync(process.execPath, ['--input-type=module', '-e', "import { ensureOAuthConfig } from './src/config.js'; ensureOAuthConfig();"], {
+  cwd: ROOT, env, encoding: 'utf8', windowsHide: true,
+});
+ok(badPass.status !== 0 && /approvalPassword/.test(badPass.stderr), 'a too-short approvalPassword is rejected with a clear error');
+fs.writeFileSync(configFile, JSON.stringify({ ...custom, publicUrl: 'https://mcp.example.test/subpath' }));
+const badUrl = spawnSync(process.execPath, ['--input-type=module', '-e', "import { ensureOAuthConfig } from './src/config.js'; ensureOAuthConfig();"], {
+  cwd: ROOT, env, encoding: 'utf8', windowsHide: true,
+});
+ok(badUrl.status !== 0 && /publicUrl/.test(badUrl.stderr), 'publicUrl with a path is rejected (origin only)');
+
+// 4b) Environment validation and portable executable discovery
+fs.writeFileSync(configFile, JSON.stringify(custom, null, 2));
+const badPort = spawnSync(process.execPath, ['--input-type=module', '-e', "import './src/config.js';"], {
+  cwd: ROOT, env: { ...env, GCM_PORT: 'not-a-port' }, encoding: 'utf8', windowsHide: true,
+});
+ok(badPort.status !== 0 && /GCM_PORT/.test(badPort.stderr), 'invalid GCM_PORT fails fast with a clear error');
+
+const bins = runModule("import { BINS } from './src/config.js'; console.log(JSON.stringify({ gitBash: BINS.gitBash }));");
+ok(!bins.gitBash || (!/\\Windows\\System32\\bash\.exe$/i.test(bins.gitBash) && !/WindowsApps\\bash\.exe$/i.test(bins.gitBash)),
+  'git_bash never falls back to the System32/WindowsApps WSL bash stub');
+
+const fakeExe = path.join(workDir, 'DeepSeek Harness.exe');
+fs.writeFileSync(fakeExe, '');
+const dsh = runModule("import { DSH } from './src/config.js'; console.log(JSON.stringify(DSH));", {
+  GCM_DSH_EXE: fakeExe, GCM_DSH_CLI: '',
+});
+const expectedCli = path.join(workDir, 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js');
+ok(dsh.exe === fakeExe && dsh.cli === expectedCli, 'DSH CLI path is derived from the configured launcher location');
 
 // 5) No real secrets are hard-coded in src/ (no gcm_cli_/gcm_cs_ literal with values; random generation only)
 for (const f of ['src/config.js', 'src/oauth-store.js', 'src/oauth.js', 'src/oauth-cli.js', 'src/server.js']) {

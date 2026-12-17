@@ -11,15 +11,23 @@ import crypto from 'node:crypto';
 import express from 'express';
 import {
   HOST, PORT, MCP_PATH, OAUTH_SCOPES, OAUTH_AUTH_CODE_TTL_SEC, OAUTH_DCR_ENABLED, OAUTH_PUBLIC_URL,
+  OAUTH_APPROVAL_PASSWORD,
 } from './config.js';
 import {
   createClient, getClient, verifyClientSecret, issueTokenSet, verifyAccessToken,
-  consumeRefreshToken, revokeToken, introspectToken, randomToken, sha256Hex, nowSec,
+  consumeRefreshToken, revokeToken, introspectToken, randomToken, sha256Hex, nowSec, countDynamicClients,
 } from './oauth-store.js';
 
 const PENDING_AUTH_TTL_SEC = 600;
+const MAX_PENDING_AUTH = 1000;
+const MAX_DYNAMIC_CLIENTS = 200;
+const APPROVAL_MAX_FAILURES = 10;
+const APPROVAL_MAX_ATTEMPTS_PER_REQUEST = 5;
+const APPROVAL_LOCKOUT_MS = 60_000;
 const pendingAuthorizations = new Map(); // request_id -> pending authorization request
 const authorizationCodes = new Map(); // sha256(code) -> authorization code record
+let approvalFailures = 0;
+let approvalBlockedUntil = 0;
 
 const urlencoded = express.urlencoded({ extended: false, limit: '100kb' });
 
@@ -246,19 +254,18 @@ function handleRegister(req, res) {
   }
 
   const grantTypes = b.grant_types === undefined ? ['authorization_code', 'refresh_token'] : b.grant_types;
-  const allowedGrants = ['authorization_code', 'refresh_token', 'client_credentials'];
+  // client_credentials is reserved for the provisioned local client whose secret lives in
+  // config/oauth/config.json. It must never be grantable through unauthenticated DCR.
+  const allowedGrants = ['authorization_code', 'refresh_token'];
   if (!Array.isArray(grantTypes) || grantTypes.length < 1 || !grantTypes.every((g) => allowedGrants.includes(g))) {
-    return oauthError(res, 400, 'invalid_client_metadata', 'grant_types must be a non-empty subset of authorization_code, refresh_token, client_credentials');
+    return oauthError(res, 400, 'invalid_client_metadata', 'grant_types must be a non-empty subset of authorization_code, refresh_token');
   }
   if (grantTypes.includes('refresh_token') && !grantTypes.includes('authorization_code')) {
     return oauthError(res, 400, 'invalid_client_metadata', 'refresh_token requires authorization_code');
   }
-  if (authMethod === 'none' && grantTypes.includes('client_credentials')) {
-    return oauthError(res, 400, 'invalid_client_metadata', 'public clients (token_endpoint_auth_method=none) cannot use client_credentials');
-  }
 
   const responseTypes = b.response_types === undefined ? ['code'] : b.response_types;
-  if (!Array.isArray(responseTypes) || responseTypes.length > 1 || !responseTypes.every((r) => r === 'code')) {
+  if (!Array.isArray(responseTypes) || responseTypes.length !== 1 || responseTypes[0] !== 'code') {
     return oauthError(res, 400, 'invalid_client_metadata', 'response_types must be ["code"]');
   }
 
@@ -270,6 +277,10 @@ function handleRegister(req, res) {
   const clientName = typeof b.client_name === 'string' && b.client_name.trim()
     ? b.client_name.trim().slice(0, 120)
     : 'Dynamic MCP Client';
+
+  if (countDynamicClients() >= MAX_DYNAMIC_CLIENTS) {
+    return oauthError(res, 429, 'temporarily_unavailable', 'Too many dynamically registered clients; remove unused entries from the OAuth store');
+  }
 
   const { client, clientSecret } = createClient({
     clientName,
@@ -328,6 +339,8 @@ function renderConsentPage(req, pending) {
   button { font-size: 1rem; padding: 10px 22px; border-radius: 8px; cursor: pointer; border: 1px solid #8886; }
   button.approve { background: #1d4ed8; color: white; border-color: #1d4ed8; }
   button.deny { background: transparent; }
+  label { display: block; font-weight: 600; margin-top: 18px; }
+  input[type="password"] { width: 100%; box-sizing: border-box; font-size: 1rem; padding: 10px 12px; margin-top: 6px; border: 1px solid #8886; border-radius: 8px; }
   small { opacity: .75; }
 </style>
 </head>
@@ -346,12 +359,15 @@ function renderConsentPage(req, pending) {
     </div>
     <form method="POST" action="/oauth/authorize">
       ${hidden}
+      <label for="approval_password">伺服器核准密碼 / Server approval password</label>
+      <input id="approval_password" name="approval_password" type="password" autocomplete="current-password" required>
+      <p><small>請輸入你在伺服器設定中設定的核准密碼。沒有密碼就無法核准動態註冊的用戶端。</small></p>
       <div class="actions">
         <button class="approve" type="submit" name="decision" value="approve">允許 / Approve</button>
         <button class="deny" type="submit" name="decision" value="deny">拒絕 / Deny</button>
       </div>
     </form>
-    <p><small>這項要求 10 分鐘內有效。核可是由本機 MCP 伺服器記錄；密碼與 token 不會出現在此頁面。</small></p>
+    <p><small>這項要求 10 分鐘內有效。必須由知道伺服器核准密碼的人核准；token 不會出現在此頁面。</small></p>
   </div>
 </body>
 </html>`;
@@ -360,6 +376,10 @@ function renderConsentPage(req, pending) {
 function handleAuthorizeGet(req, res) {
   res.set('Cache-Control', 'no-store');
   pruneTransient();
+  if (pendingAuthorizations.size >= MAX_PENDING_AUTH) {
+    res.set('Retry-After', '60');
+    return res.status(429).type('text/plain').send('OAuth error: temporarily_unavailable (too many pending authorization requests)');
+  }
   const q = req.query || {};
   const clientId = typeof q.client_id === 'string' ? q.client_id : '';
   const redirectUri = typeof q.redirect_uri === 'string' ? q.redirect_uri : '';
@@ -378,6 +398,14 @@ function handleAuthorizeGet(req, res) {
   }
   if (!(client.grant_types || []).includes('authorization_code')) {
     return redirectError(res, redirectUri, { error: 'unauthorized_client', error_description: 'Client is not registered for authorization_code', state, iss });
+  }
+  if (!OAUTH_APPROVAL_PASSWORD) {
+    res.set('X-Frame-Options', 'DENY');
+    return res.status(403).type('text/plain').send(
+      'OAuth error: unauthorized_client (browser consent is disabled). '
+      + 'Set approvalPassword in config/oauth/config.json (or GCM_APPROVAL_PASSWORD) and restart the server; '
+      + 'local CLI clients can use "npm run oauth:token".',
+    );
   }
   const codeChallenge = typeof q.code_challenge === 'string' ? q.code_challenge : '';
   const codeChallengeMethod = typeof q.code_challenge_method === 'string' ? q.code_challenge_method : '';
@@ -430,13 +458,40 @@ function handleAuthorizePost(req, res) {
     return res.status(400).set('X-Frame-Options', 'DENY').type('text/plain')
       .send('OAuth error: invalid_request (authorization request is invalid or expired; restart the sign-in flow)');
   }
-  pendingAuthorizations.delete(requestId);
   const iss = getPublicUrl(req);
   if (decision !== 'approve') {
+    pendingAuthorizations.delete(requestId);
     return redirectError(res, pending.redirectUri, {
       error: 'access_denied', error_description: 'The resource owner denied the request', state: pending.state, iss,
     });
   }
+  // The CSRF token only proves that the form came from the consent page we issued;
+  // it is readable by anyone who can fetch that page. Approval therefore also requires
+  // a secret that only the server operator knows (fail closed when none is configured).
+  if (!OAUTH_APPROVAL_PASSWORD) {
+    return res.status(403).set('X-Frame-Options', 'DENY').type('text/plain')
+      .send('OAuth error: unauthorized_client (browser consent is disabled)');
+  }
+  const nowMs = Date.now();
+  if (nowMs < approvalBlockedUntil) {
+    res.set('Retry-After', String(Math.max(1, Math.ceil((approvalBlockedUntil - nowMs) / 1000))));
+    return res.status(429).set('X-Frame-Options', 'DENY').type('text/plain')
+      .send('OAuth error: slow_down (too many failed approval attempts; try again later)');
+  }
+  const approvalPassword = typeof b.approval_password === 'string' ? b.approval_password : '';
+  if (!approvalPassword || !safeEqualString(approvalPassword, OAUTH_APPROVAL_PASSWORD)) {
+    approvalFailures += 1;
+    pending.failedAttempts = (pending.failedAttempts || 0) + 1;
+    if (approvalFailures >= APPROVAL_MAX_FAILURES) {
+      approvalFailures = 0;
+      approvalBlockedUntil = nowMs + APPROVAL_LOCKOUT_MS;
+    }
+    if (pending.failedAttempts >= APPROVAL_MAX_ATTEMPTS_PER_REQUEST) pendingAuthorizations.delete(requestId);
+    return res.status(403).set('X-Frame-Options', 'DENY').type('text/plain')
+      .send('OAuth error: access_denied (invalid approval password)');
+  }
+  approvalFailures = 0;
+  pendingAuthorizations.delete(requestId);
   const code = randomToken('gcm_code_', 32);
   authorizationCodes.set(sha256Hex(code), {
     clientId: pending.clientId,

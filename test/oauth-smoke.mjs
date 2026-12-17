@@ -1,12 +1,13 @@
 // End-to-end OAuth 2.1 protocol test (no external test framework).
 // Requires: node src/server.js --http running on BASE (default http://127.0.0.1:7391)
-// and oauth-credentials.json provisioned (the server auto-provisions on startup).
+// and an approvalPassword configured in config/oauth/config.json (or GCM_APPROVAL_PASSWORD)
+// for the browser-consent flows. For a self-contained isolated run use test/security.mjs.
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { ensureOAuthConfig, DEFAULT_PUBLIC_URL } from '../src/config.js';
+import { ensureOAuthConfig, DEFAULT_PUBLIC_URL, OAUTH_APPROVAL_PASSWORD } from '../src/config.js';
 
 const BASE = (process.env.GCM_URL_BASE || DEFAULT_PUBLIC_URL).replace(/\/+$/, '');
 const MCP = `${BASE}/mcp`;
@@ -67,7 +68,9 @@ async function approve({ inputs }) {
     method: 'POST',
     redirect: 'manual',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ request_id: inputs.request_id, csrf: inputs.csrf, decision: 'approve' }).toString(),
+    body: new URLSearchParams({
+      request_id: inputs.request_id, csrf: inputs.csrf, approval_password: OAUTH_APPROVAL_PASSWORD, decision: 'approve',
+    }).toString(),
   });
   ok(res.status === 302, 'approve POST returns 302 redirect');
   const loc = new URL(res.headers.get('location'));
@@ -75,6 +78,10 @@ async function approve({ inputs }) {
 }
 
 console.log(`OAuth smoke against ${BASE}`);
+if (!OAUTH_APPROVAL_PASSWORD) {
+  console.error('oauth:smoke needs approvalPassword (>= 12 chars) in config/oauth/config.json or GCM_APPROVAL_PASSWORD for the consent flows.');
+  process.exit(1);
+}
 
 // ---------------------------------------------------------------------------------------------
 // 1. Discovery metadata

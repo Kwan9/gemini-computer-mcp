@@ -14,7 +14,7 @@ import { ensureProvisionedClient } from './oauth-store.js';
 
 const INSTRUCTIONS = [
   'This server exposes the local Windows machine of the user.',
-  'Tools: pwsh (PowerShell 7 only), git_bash (Git for Windows MSYS2 bash), wsl (Linux bash inside WSL, default Ubuntu-26.04), run_command (shell selector), agy (Antigravity CLI print mode), dsh (DeepSeek Harness headless), environment_info.',
+  'Tools: pwsh (PowerShell 7 only), git_bash (Git for Windows MSYS2 bash), wsl (Linux bash inside WSL, default WSL distribution), run_command (shell selector), agy (Antigravity CLI print mode), dsh (DeepSeek Harness headless), environment_info.',
   'Prefer pwsh for Windows files/processes, git_bash for Unix-style text tools on Windows, wsl for Linux-only tooling.',
   'Always inspect exit_code, stdout and stderr. Commands are real and can modify or delete data, so keep destructive actions intentional and explain them.',
   'Keep individual calls short when connected through a web chat because remote RPC timeouts can be near 60 seconds.',
@@ -128,10 +128,19 @@ function startHttp() {
   app.get(MCP_PATH, requireOAuth, methodNotAllowed);
   app.delete(MCP_PATH, requireOAuth, methodNotAllowed);
 
-  // Malformed JSON or body-parser errors.
-  app.use((err, _req, res, _next) => {
-    const status = err && err.status === 413 ? 413 : 400;
-    res.status(status).json({ jsonrpc: '2.0', error: { code: -32700, message: 'Invalid request body: ' + (err?.message || 'parse error') }, id: null });
+  // Malformed JSON / oversized bodies are client errors; everything else is an internal error.
+  app.use((err, _req, res, next) => {
+    if (res.headersSent) return next(err);
+    const bodyStatus = err?.status;
+    if (bodyStatus === 400 || bodyStatus === 413) {
+      return res.status(bodyStatus).json({
+        jsonrpc: '2.0',
+        error: { code: -32700, message: 'Invalid request body: ' + (err?.message || 'parse error') },
+        id: null,
+      });
+    }
+    console.error(`[${SERVER_NAME}] request error:`, err);
+    return res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: 'Internal server error' }, id: null });
   });
 
   const server = app.listen(PORT, HOST, () => {

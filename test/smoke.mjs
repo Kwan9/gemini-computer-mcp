@@ -67,24 +67,43 @@ async function call(name, args) {
 
 let r = await call('environment_info', {});
 check(!r.res.isError && r.text.includes('gemini-computer-mcp'), 'environment_info works');
+const infoText = r.text;
+const has = (label) => infoText.split('\n').some((line) => line.trim().startsWith(label) && !line.includes('NOT FOUND'));
+const hasPwsh = has('pwsh (PowerShell 7 only):');
+const hasGitBash = has('git_bash:');
+const hasWsl = has('wsl:');
 
-r = await call('pwsh', { command: '$PSVersionTable.PSVersion.ToString(); "PWSH_OK"' });
-check(!r.res.isError && r.text.includes('PWSH_OK') && r.text.includes('7.'), 'pwsh runs PowerShell 7');
+if (hasPwsh) {
+  r = await call('pwsh', { command: '$PSVersionTable.PSVersion.ToString(); "PWSH_OK"' });
+  check(!r.res.isError && r.text.includes('PWSH_OK') && r.text.includes('7.'), 'pwsh runs PowerShell 7');
+} else {
+  console.log('  skip - pwsh not found in this environment');
+}
 
-r = await call('git_bash', { command: 'echo GITBASH_OK; pwd; uname -o' });
-check(!r.res.isError && r.text.includes('GITBASH_OK'), 'git_bash runs');
+if (hasGitBash) {
+  r = await call('git_bash', { command: 'echo GITBASH_OK; pwd; uname -o' });
+  check(!r.res.isError && r.text.includes('GITBASH_OK'), 'git_bash runs');
+} else {
+  console.log('  skip - git_bash not found in this environment');
+}
 
-r = await call('wsl', { command: 'echo WSL_OK; whoami; uname -s' });
-check(!r.res.isError && r.text.includes('WSL_OK'), 'wsl runs Linux command');
+if (hasWsl) {
+  r = await call('wsl', { command: 'echo WSL_OK; whoami; uname -s' });
+  check(!r.res.isError && r.text.includes('WSL_OK'), 'wsl runs Linux command');
+} else {
+  console.log('  skip - wsl not found in this environment');
+}
 
-r = await call('run_command', { shell: 'pwsh', command: '"RUNCMD_OK"' });
-check(!r.res.isError && r.text.includes('RUNCMD_OK'), 'run_command dispatches');
+if (hasPwsh) {
+  r = await call('run_command', { shell: 'pwsh', command: '"RUNCMD_OK"' });
+  check(!r.res.isError && r.text.includes('RUNCMD_OK'), 'run_command dispatches');
 
-r = await call('pwsh', { command: 'Write-Error boom; exit 7' });
-check(r.res.isError === true && /exit_code=7/.test(r.text), 'non-zero exit is surfaced as isError');
+  r = await call('pwsh', { command: 'Write-Error boom; exit 7' });
+  check(r.res.isError === true && /exit_code=7/.test(r.text), 'non-zero exit is surfaced as isError');
 
-r = await call('pwsh', { command: 'Start-Sleep -Seconds 5', timeout_sec: 1 });
-check(r.res.isError === true && r.text.includes('TIMED OUT'), 'timeout kills the process');
+  r = await call('pwsh', { command: 'Start-Sleep -Seconds 5', timeout_sec: 1 });
+  check(r.res.isError === true && r.text.includes('TIMED OUT'), 'timeout kills the process');
+}
 
 if (all) {
   console.log('\n--- slow / external agents ---');

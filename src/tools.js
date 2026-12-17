@@ -77,10 +77,10 @@ async function runWsl(command, { cwd, timeoutSec, distro, toolName = 'wsl' }) {
     return missingBinary(toolName, 'wsl.exe was not found. Install WSL or set GCM_WSL.');
   }
   const target = (distro && distro.trim()) || WSL_DEFAULT_DISTRO;
-  if (!/^[\w.\-]+$/.test(target)) {
+  if (target && !/^[\w.\-]+$/.test(target)) {
     return { text: `[${toolName}] ERROR: invalid WSL distro name: ${target}`, isError: true };
   }
-  const args = ['-d', target, '--', 'bash', '-lc', command];
+  const args = target ? ['-d', target, '--', 'bash', '-lc', command] : ['--', 'bash', '-lc', command];
   const res = await runProcess({
     file: BINS.wsl,
     args,
@@ -90,7 +90,7 @@ async function runWsl(command, { cwd, timeoutSec, distro, toolName = 'wsl' }) {
     tool: toolName,
     commandPreview: `[${target}] ${command}`,
   });
-  return { text: formatResult(res, `wsl:${target}`), isError: !res.ok };
+  return { text: formatResult(res, target ? `wsl:${target}` : 'wsl'), isError: !res.ok };
 }
 
 /** Delegate a task to the local Antigravity CLI (agy) in non-interactive print mode. */
@@ -141,7 +141,7 @@ function envInfo() {
     `default_cwd: ${DEFAULT_CWD}`,
     `allowed_roots: ${ALLOWED_ROOTS.length ? ALLOWED_ROOTS.join('; ') : '(unrestricted)'}`,
     `max_timeout_sec: ${MAX_TIMEOUT_SEC}`,
-    `wsl_default_distro: ${WSL_DEFAULT_DISTRO}`,
+    `wsl_default_distro: ${WSL_DEFAULT_DISTRO || '(system default)'}`,
     '',
     'executables:',
     `  pwsh (PowerShell 7 only): ${BINS.pwsh || 'NOT FOUND'}`,
@@ -178,7 +178,7 @@ function shellTools(executor) {
       name: 'git_bash',
       title: 'Run Git Bash command',
       description:
-        'Run a command in Git Bash (MSYS2 bash, typically D:\\Program Files\\Git\\bin\\bash.exe) on the local Windows machine. Use for Unix tools available in Git Bash (grep/rg/ls/curl/git/sed/awk). Not WSL. Default timeout 60s, max 600s.',
+        'Run a command in Git Bash (MSYS2 bash) on the local Windows machine. Use for Unix tools available in Git Bash (grep/rg/ls/curl/git/sed/awk). Not WSL. Default timeout 60s, max 600s.',
       inputSchema: {
         type: 'object',
         properties: { command: { type: 'string', description: 'Shell command line executed by Git Bash bash -c.' }, ...COMMON_PROPS },
@@ -195,12 +195,12 @@ function shellTools(executor) {
       name: 'wsl',
       title: 'Run Linux command in WSL',
       description:
-        'Run a Linux command inside a WSL distribution (default Ubuntu-26.04) using bash -lc. Use for Linux toolchains or services that live inside WSL. Default timeout 60s, max 600s.',
+        'Run a Linux command inside a WSL distribution (defaults to the system default WSL distribution) using bash -lc. Use for Linux toolchains or services that live inside WSL. Default timeout 60s, max 600s.',
       inputSchema: {
         type: 'object',
         properties: {
           command: { type: 'string', description: 'Linux shell command executed in the WSL distro via bash -lc.' },
-          distro: { type: 'string', description: 'Optional WSL distro name; defaults to Ubuntu-26.04.' },
+          distro: { type: 'string', description: 'Optional WSL distro name; defaults to the system default WSL distribution.' },
           ...COMMON_PROPS,
         },
         required: ['command'],

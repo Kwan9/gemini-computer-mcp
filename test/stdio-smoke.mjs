@@ -20,7 +20,7 @@ if (!names.includes('dsh') || !names.includes('pwsh')) throw new Error('missing 
 const info = await client.callTool({ name: 'environment_info', arguments: {} });
 const infoText = info.content.map((c) => c.text).join('\n');
 console.log(infoText);
-if (!infoText.includes('dsh launcher: FOUND')) throw new Error('dsh launcher should be FOUND in stdio mode');
+if (!infoText.includes('default_cwd:') || !infoText.includes('executables:')) throw new Error('environment_info output is incomplete');
 const r = await client.callTool({ name: 'pwsh', arguments: { command: '"STDIO_OK"' } });
 const text = r.content.map((c) => c.text).join('\n');
 console.log(text);

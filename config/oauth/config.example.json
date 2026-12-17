@@ -6,5 +6,6 @@
   "publicUrl": "",
   "accessTokenTtlSec": 3600,
   "refreshTokenTtlSec": 2592000,
-  "dcrEnabled": true
+  "dcrEnabled": true,
+  "approvalPassword": ""
 }

@@ -15,6 +15,35 @@
 
 ---
 
+## [Unreleased]
+
+### Security
+
+- 修補 Dynamic Client Registration 權限過大：動態註冊只能申請 `authorization_code` / `refresh_token`，`client_credentials` 僅限 `config/oauth/config.json` 的 provisioned client；避免未認證的遠端用戶端自助註冊並取得執行本機命令的 access token。
+- 授權同意頁不再只依賴可被任意抓取的 CSRF token：新增 `approvalPassword`（建議用 `GCM_APPROVAL_PASSWORD` 覆寫）；未設定時 Authorization Code 流程 fail closed（回 403），錯誤密碼 5 次使該次要求失效、全域連續 10 次失敗暫時鎖定 60 秒。
+- `provision --force` 或同步變更 provisioned client 設定時，立即撤銷該用戶端既有所有 access/refresh token；舊 token 不再於 TTL 內繼續有效。
+- `oauth-store.json` 損壞時 OAuth 端點 fail closed（HTTP 500），不再把損壞檔案當空 store 而靜默覆寫；錯誤回應區分 client body parse error（400/413）與內部錯誤（500）。
+- 限制動態註冊用戶端最多 200 個、待核准授權最多 1000 個，降低未認證 DoS 的無界成長。
+- 直接依賴 `zod` 由 `^3.25.0`（安裝到 3.25.76）升級至 `^4.6.7`，避開 GHSA-mrhx-c7xc-m3w5（high，受限集合驗證的記憶體耗盡）；`@modelcontextprotocol/sdk@1.32.2` 與 `zod-to-json-schema@3.25.2` 的 peer/dependency 範圍皆允許 `^4`，`npm audit --omit=dev` 為 0 vulnerabilities。
+
+### Fixed
+
+- `BASE_CHILD_ENV` 之前只有宣告、從未套用到子行程；現在 `runProcess` 會併入（UTF-8 locale、`PYTHONUTF8`、`NO_COLOR`、pager 設定等）。
+- Windows 逾時終止時若 `taskkill` 失敗，會回退到 `child.kill('SIGKILL')`。
+- 移除原始碼內 D 盤專屬預設路徑與 `Ubuntu-26.04` 預設發行版假設：Git Bash / PowerShell / WSL / DSH 從標準安裝位置、`PATH` 或執行檔相對位置尋找；WSL 預設使用系統預設發行版；DSH CLI 路徑由 `GCM_DSH_EXE` 安裝位置推導，仍可用環境變數覆寫。
+- 環境變數 `GCM_PORT`、OAuth TTL、輸出上限、逾時上限加入整數範圍驗證；`publicUrl` 只接受 origin（拒絕帶路徑）；`approvalPassword` 過短會明確報錯。
+- README 更正：Windows 不 enforce POSIX 0600；legacy `oauth-credentials.json` 僅首次遷移讀取；瀏覽器同意需設定核准密碼；更新測試與安全說明。
+- `test/smoke.mjs` 會略過本機缺少的可選工具；`test/stdio-smoke.mjs` 不再要求安裝 `dsh`；`test/oauth-smoke.mjs` 的同意流程會帶入核准密碼。
+
+### Added
+
+- 新增 `node src/oauth-cli.js revoke-all`（`npm run oauth:revoke-all`）一次撤銷 store 內全部 access/refresh token；更換 `approvalPassword` 後可立即清除既有授權，README 已註明更換密碼本身不會使已簽發 token 失效。
+- `test/security.mjs`（`npm run test:security`）：以隨機 loopback 埠及系統暫存 config/store 自我啟動伺服器，覆蓋 DCR 權限、同意密碼 fail-closed、錯誤密碼、核准流程、輪替撤銷、store 損壞、子行程環境變數。
+- `npm test`：依序執行設定測試、安全回歸測試與 stdio smoke（需要 PowerShell 7）。
+- `package.json` 補上 `license: MIT`。
+
+---
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
@@ -63,7 +92,7 @@
   - Refresh token 輪替、`client_credentials`、RFC 7009 撤銷、RFC 7662 introspection
   - RFC 8707 `resource` audience 綁定、scope `mcp:tools`
 - `src/oauth-cli.js`：`provision` / `token` 管理 provisioned confidential client。
-- `test/oauth-smoke.mjs`：62 項斷言的 OAuth 端到端測試。
+- `test/oauth-smoke.mjs`：61 項斷言的 OAuth 端到端測試。
 - HTTP CORS 標頭與 `GCM_PUBLIC_URL` 支援。
 
 ### Changed

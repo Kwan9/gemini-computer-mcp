@@ -3,6 +3,7 @@
 // Client ID/Secret are read from config/oauth/config.json (never hard-coded in source).
 //   node src/oauth-cli.js provision [--force]   sync or rotate credentials in config/oauth/config.json + oauth-store.json
 //   node src/oauth-cli.js token                 exchange the configured client for an OAuth access token
+//   node src/oauth-cli.js revoke-all            revoke every access/refresh token in the OAuth store
 //   node src/oauth-cli.js config-path           print the OAuth config file path
 //   node src/oauth-cli.js token-cache-path      print the runtime token cache path
 import fs from 'node:fs';
@@ -11,7 +12,7 @@ import {
   OAUTH_CONFIG_FILE, OAUTH_TOKEN_CACHE_FILE, DEFAULT_PUBLIC_URL, MCP_PATH,
   ensureOAuthConfig,
 } from './config.js';
-import { ensureProvisionedClient } from './oauth-store.js';
+import { ensureProvisionedClient, revokeAllTokens } from './oauth-store.js';
 
 function writeTokenCache(data) {
   const tmp = `${OAUTH_TOKEN_CACHE_FILE}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
@@ -105,6 +106,9 @@ if (cmd === 'provision') {
   }, null, 2));
 } else if (cmd === 'token') {
   await getToken();
+} else if (cmd === 'revoke-all') {
+  const counts = revokeAllTokens();
+  console.log(JSON.stringify({ revoked: true, ...counts }, null, 2));
 } else if (cmd === 'config-path') {
   console.log(OAUTH_CONFIG_FILE);
 } else if (cmd === 'token-cache-path') {
@@ -114,6 +118,7 @@ if (cmd === 'provision') {
     'Usage: node src/oauth-cli.js <command>',
     '  provision [--force]   sync config/oauth/config.json to the OAuth store (or generate new clientId/clientSecret and rotate with --force)',
     '  token                 exchange the configured client (client_credentials) for an OAuth access token; cached in oauth-token.json',
+    '  revoke-all            revoke every access/refresh token in oauth-store.json',
     '  config-path           print the OAuth config file path',
     '  token-cache-path      print the runtime token cache path',
   ].join('\n'));

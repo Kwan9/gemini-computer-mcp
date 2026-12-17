@@ -12,8 +12,17 @@ export const SERVER_NAME = 'gemini-computer-mcp';
 export const SERVER_VERSION = '0.3.0';
 
 export const HOST = process.env.GCM_HOST || '127.0.0.1';
-// 7391 is intentional: 7341 is the default of the separate "local-mcp-bridge-server" project.
-export const PORT = Number(process.env.GCM_PORT || 7391);
+function positiveIntEnv(name, fallback, { min = 1, max = Number.MAX_SAFE_INTEGER } = {}) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min || n > max) {
+    throw new Error(`${name} must be an integer between ${min} and ${max}`);
+  }
+  return n;
+}
+
+export const PORT = positiveIntEnv('GCM_PORT', 7391, { min: 1, max: 65535 });
 export const MCP_PATH = process.env.GCM_MCP_PATH || '/mcp';
 
 // ---- OAuth 2.1 / MCP authorization settings -----------------------------------------------
@@ -37,6 +46,10 @@ const OAUTH_CONFIG_DEFAULTS = {
   accessTokenTtlSec: 3600,
   refreshTokenTtlSec: 30 * 24 * 3600,
   dcrEnabled: true,
+  // Empty disables the browser Authorization Code consent flow (fail closed).
+  // Set a passphrase of at least 12 characters to let the resource owner approve clients
+  // that were registered through Dynamic Client Registration.
+  approvalPassword: '',
 };
 
 function generateOAuthClientCredentials() {
@@ -70,11 +83,15 @@ function normalizeOAuthConfig(raw) {
   }
   const scope = [...new Set(scopeTokens)].join(' ');
 
+  if (cfg.publicUrl !== undefined && typeof cfg.publicUrl !== 'string') {
+    errors.push('publicUrl must be a string');
+  }
   let publicUrl = '';
   if (typeof cfg.publicUrl === 'string' && cfg.publicUrl.trim() !== '') {
     try {
       const u = new URL(cfg.publicUrl.trim());
-      if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash) {
+      if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password || u.search || u.hash
+          || (u.pathname !== '/' && u.pathname !== '')) {
         errors.push('publicUrl must be an http(s) origin URL without credentials, query or fragment');
       } else {
         publicUrl = cfg.publicUrl.trim().replace(/\/+$/, '');
@@ -94,6 +111,15 @@ function normalizeOAuthConfig(raw) {
   }
   if (typeof cfg.dcrEnabled !== 'boolean') errors.push('dcrEnabled must be true or false');
 
+  if (cfg.approvalPassword !== undefined && typeof cfg.approvalPassword !== 'string') {
+    errors.push('approvalPassword must be a string');
+  }
+  const approvalPassword = typeof cfg.approvalPassword === 'string' ? cfg.approvalPassword : '';
+  if (approvalPassword !== ''
+      && (approvalPassword.trim().length < 12 || approvalPassword.length > 256)) {
+    errors.push('approvalPassword must be empty (disables browser consent) or 12-256 characters with at least 12 non-whitespace characters');
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid OAuth config (${OAUTH_CONFIG_FILE}): ${errors.join('; ')}`);
   }
@@ -106,6 +132,7 @@ function normalizeOAuthConfig(raw) {
     accessTokenTtlSec,
     refreshTokenTtlSec,
     dcrEnabled: cfg.dcrEnabled,
+    approvalPassword,
   };
 }
 
@@ -178,14 +205,23 @@ export const OAUTH_CLIENT_SECRET = INITIAL_OAUTH_CONFIG.clientSecret;
  */
 export const OAUTH_PUBLIC_URL = (process.env.GCM_PUBLIC_URL || INITIAL_OAUTH_CONFIG.publicUrl || '').replace(/\/+$/, '');
 export const DEFAULT_PUBLIC_URL = OAUTH_PUBLIC_URL || `http://${HOST}:${PORT}`;
-export const OAUTH_ACCESS_TOKEN_TTL_SEC = Number(process.env.GCM_OAUTH_ACCESS_TTL || INITIAL_OAUTH_CONFIG.accessTokenTtlSec);
-export const OAUTH_REFRESH_TOKEN_TTL_SEC = Number(process.env.GCM_OAUTH_REFRESH_TTL || INITIAL_OAUTH_CONFIG.refreshTokenTtlSec);
+export const OAUTH_ACCESS_TOKEN_TTL_SEC = positiveIntEnv('GCM_OAUTH_ACCESS_TTL', INITIAL_OAUTH_CONFIG.accessTokenTtlSec, { min: 60, max: 31536000 });
+export const OAUTH_REFRESH_TOKEN_TTL_SEC = positiveIntEnv('GCM_OAUTH_REFRESH_TTL', INITIAL_OAUTH_CONFIG.refreshTokenTtlSec, { min: 300, max: 31536000 });
 export const OAUTH_DCR_ENABLED = process.env.GCM_OAUTH_DISABLE_DCR === '1' ? false : INITIAL_OAUTH_CONFIG.dcrEnabled;
+const ENV_APPROVAL_PASSWORD = process.env.GCM_APPROVAL_PASSWORD;
+if (ENV_APPROVAL_PASSWORD !== undefined && ENV_APPROVAL_PASSWORD !== ''
+    && (ENV_APPROVAL_PASSWORD.trim().length < 12 || ENV_APPROVAL_PASSWORD.length > 256)) {
+  throw new Error('GCM_APPROVAL_PASSWORD must be empty (disables browser consent) or 12-256 characters with at least 12 non-whitespace characters');
+}
+export const OAUTH_APPROVAL_PASSWORD = ENV_APPROVAL_PASSWORD !== undefined
+  ? ENV_APPROVAL_PASSWORD
+  : INITIAL_OAUTH_CONFIG.approvalPassword;
 
 export const DEFAULT_CWD = process.env.GCM_DEFAULT_CWD || ROOT;
-export const MAX_OUTPUT_CHARS = Number(process.env.GCM_MAX_OUTPUT_CHARS || 120000);
-export const MAX_TIMEOUT_SEC = Number(process.env.GCM_MAX_TIMEOUT_SEC || 600);
-export const WSL_DEFAULT_DISTRO = process.env.GCM_WSL_DISTRO || 'Ubuntu-26.04';
+export const MAX_OUTPUT_CHARS = positiveIntEnv('GCM_MAX_OUTPUT_CHARS', 120000, { min: 100 });
+export const MAX_TIMEOUT_SEC = positiveIntEnv('GCM_MAX_TIMEOUT_SEC', 600, { min: 1, max: 86400 });
+// Empty means "let wsl.exe use the user's default distribution".
+export const WSL_DEFAULT_DISTRO = process.env.GCM_WSL_DISTRO || '';
 
 /** Optional allow-list of directories the cwd argument may point to (path.delimiter separated). */
 export const ALLOWED_ROOTS = (process.env.GCM_ALLOWED_ROOTS || '')
@@ -214,19 +250,31 @@ export function findOnPath(exe) {
 
 const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
 
+/** Locate Git for Windows' bash; never fall back to System32/WSL bash.exe. */
+function findGitBash() {
+  const candidates = [process.env.GCM_GIT_BASH];
+  for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], path.join(localAppData, 'Programs')]) {
+    if (base) candidates.push(path.join(base, 'Git', 'bin', 'bash.exe'));
+  }
+  const gitExe = findOnPath('git.exe');
+  if (gitExe) {
+    const gitDir = path.dirname(gitExe); // ...\Git\cmd\git.exe or ...\Git\bin\git.exe
+    const gitRoot = /^(cmd|bin)$/i.test(path.basename(gitDir)) ? path.dirname(gitDir) : gitDir;
+    candidates.push(path.join(gitRoot, 'bin', 'bash.exe'), path.join(gitRoot, 'usr', 'bin', 'bash.exe'));
+  }
+  const launcher = findOnPath('git-bash.exe');
+  if (launcher) candidates.push(path.join(path.dirname(launcher), 'bin', 'bash.exe'));
+  return firstExisting(candidates);
+}
+
 export const BINS = {
-  // Hard rule of this machine: only PowerShell 7 (pwsh), never Windows PowerShell 5.1.
+  // Only PowerShell 7 (pwsh), never Windows PowerShell 5.1.
   pwsh: firstExisting([
     process.env.GCM_PWSH,
-    'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'PowerShell', '7', 'pwsh.exe'),
     findOnPath('pwsh.exe'),
   ]),
-  gitBash: firstExisting([
-    process.env.GCM_GIT_BASH,
-    'D:\\Program Files\\Git\\bin\\bash.exe',
-    'C:\\Program Files\\Git\\bin\\bash.exe',
-    findOnPath('bash.exe'),
-  ]),
+  gitBash: findGitBash(),
   wsl: firstExisting([
     process.env.GCM_WSL,
     'C:\\Windows\\System32\\wsl.exe',
@@ -245,15 +293,37 @@ export const BINS = {
 };
 
 // DSH CLI is shipped inside the installed app; launch it through the app's Electron binary in Node mode.
+// The CLI path is derived from the launcher location and can be overridden with GCM_DSH_EXE / GCM_DSH_CLI.
+function dshExeFromPathHint() {
+  const pathEnv = process.env.PATH || process.env.Path || '';
+  for (const rawDir of pathEnv.split(path.delimiter)) {
+    const dir = rawDir.replace(/^"|"$/g, '').trim();
+    if (!dir || !dir.toLowerCase().includes('deepseek harness')) continue;
+    let current = path.resolve(dir);
+    for (let depth = 0; depth < 8; depth += 1) {
+      const candidate = path.join(current, 'DeepSeek Harness.exe');
+      if (fs.existsSync(candidate)) return candidate;
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+  return null;
+}
+const dshExe = firstExisting([
+  process.env.GCM_DSH_EXE,
+  path.join(process.env.ProgramFiles || 'C:\\Program Files', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+  path.join(localAppData, 'Programs', 'DeepSeek Harness', 'DeepSeek Harness.exe'),
+  findOnPath('DeepSeek Harness.exe'),
+  dshExeFromPathHint(),
+]);
 export const DSH = {
-  exe: firstExisting([
-    process.env.GCM_DSH_EXE,
-    'D:\\Program Files\\DeepSeek Harness\\DeepSeek Harness.exe',
-  ]),
+  exe: dshExe,
   // This file lives inside resources\\app.asar (a virtual path only the Electron runtime can read),
   // so plain fs.existsSync from external Node returns false. Do not gate it on existsSync.
-  cli: process.env.GCM_DSH_CLI
-    || 'D:\\Program Files\\DeepSeek Harness\\resources\\app.asar\\dsh\\node_modules\\@deepseek-ai\\dsh-desktop-host\\lib\\cli.js',
+  cli: process.env.GCM_DSH_CLI || (dshExe
+    ? path.join(path.dirname(dshExe), 'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-desktop-host', 'lib', 'cli.js')
+    : ''),
 };
 
 /** Environment variables applied to every child process so output is UTF-8. */

@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { LOG_DIR, AUDIT_LOG, MAX_OUTPUT_CHARS } from './config.js';
+import { LOG_DIR, AUDIT_LOG, MAX_OUTPUT_CHARS, BASE_CHILD_ENV } from './config.js';
 
 const isWin = process.platform === 'win32';
 
@@ -9,8 +9,8 @@ function killTree(child) {
   if (!child || child.exitCode !== null) return;
   if (isWin && child.pid) {
     try {
-      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
-      return;
+      const killed = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      if (!killed.error && killed.status === 0) return;
     } catch {
       // fall through to child.kill
     }
@@ -43,7 +43,7 @@ export function runProcess({ file, args = [], cwd, env = {}, stdin, timeoutMs = 
     try {
       child = spawn(file, args, {
         cwd,
-        env: { ...process.env, ...env },
+        env: { ...process.env, ...BASE_CHILD_ENV, ...env },
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
