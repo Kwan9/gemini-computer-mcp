@@ -33,6 +33,7 @@
 - 移除原始碼內 D 盤專屬預設路徑與 `Ubuntu-26.04` 預設發行版假設：Git Bash / PowerShell / WSL / DSH 從標準安裝位置、`PATH` 或執行檔相對位置尋找；WSL 預設使用系統預設發行版；DSH CLI 路徑由 `GCM_DSH_EXE` 安裝位置推導，仍可用環境變數覆寫。
 - 環境變數 `GCM_PORT`、OAuth TTL、輸出上限、逾時上限加入整數範圍驗證；`publicUrl` 只接受 origin（拒絕帶路徑）；`approvalPassword` 過短會明確報錯。
 - README 更正：Windows 不 enforce POSIX 0600；legacy `oauth-credentials.json` 僅首次遷移讀取；瀏覽器同意需設定核准密碼；更新測試與安全說明。
+- 第二輪 README 規範校對：設定範例改為空白 `clientId` / `clientSecret` / `approvalPassword`，避免複製文件範例後沿用公開的已知憑證或密碼；統一 LICENSE 著作權標示為 `Kwan9`；補齊 legacy 遷移例外、`/oauth/token` 用戶端驗證、`approval_password` 表單欄位、WSL 預設發行版、輸出上限截斷與 `npm start` 需另開終端機等說明；移除對 Gemini 平台相容性的過度斷言；`test/stdio-smoke.mjs` 改用暫存 `GCM_OAUTH_CONFIG`，不碰真實設定檔；`pwsh` 工具描述改為 default 120k per stream 以符合可調輸出上限。
 - `test/smoke.mjs` 會略過本機缺少的可選工具；`test/stdio-smoke.mjs` 不再要求安裝 `dsh`；`test/oauth-smoke.mjs` 的同意流程會帶入核准密碼。
 
 ### Added
@@ -69,7 +70,7 @@
 
 - Client ID / Secret 不再由程式碼或 README 寫死；`config/oauth/config.json`、`oauth-token.json`、`oauth-store.json`、`oauth-credentials.json`、`.gcm-token`、`logs/` 全部列入 `.gitignore`。
 - 舊 `oauth-credentials.json`（v0.2）僅在首次升級且新設定檔不存在時讀取以遷移憑證；之後不再使用。
-- README 僅保留佔位符（`your-client-id` / `your-client-secret`），不包含真實密鑰或機器資訊。
+- README 的設定範例只保留空白佔位符（留空會自動產生隨機憑證；核准密碼須自行填入），不包含真實密鑰或機器資訊。
 
 ### Migration
 

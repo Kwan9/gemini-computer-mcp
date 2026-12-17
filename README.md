@@ -20,7 +20,7 @@
   - Resource Indicators（RFC 8707）、`iss` 回應參數（RFC 9207）
 - Client ID / Client Secret / Scope / TTL / Public URL / 同意頁核准密碼全部可由 `config/oauth/config.json` 調整；憑證未設定時自動產生。
 - 指令逾時終止 process tree、UTF-8 輸出、輸出上限、JSONL 稽核記錄。
-- 僅 Windows 專用；強制使用 PowerShell 7，絕不呼叫舊版 Windows PowerShell 5.1。
+- 僅 Windows 專用；僅尋找並使用 PowerShell 7（`pwsh.exe`），不呼叫舊版 Windows PowerShell 5.1。
 
 ---
 
@@ -37,7 +37,7 @@ gemini-computer-mcp
   ├─ oauth-store.js    clients 與 access/refresh tokens（只存 hash）
   ├─ tools.js          7 個 MCP 工具定義與 JSON Schema
   ├─ runner.js         spawn、逾時、輸出上限、稽核
-  └─ config/oauth/config.json   Client ID / Secret / TTL / Public URL（gitignored）
+  └─ config/oauth/config.json   Client ID / Secret / approvalPassword / TTL / Public URL（gitignored）
 
 網頁版 Gemini 的瀏覽器橋接範例：
 gemini.google.com → MCP SuperAssistant 擴充 → localhost:3006 (SSE proxy) → stdio → 本伺服器
@@ -72,6 +72,8 @@ npm run oauth:token          # 用 config/oauth/config.json 的用戶端換取 a
 npm run smoke                # 選用：MCP 工具端到端測試
 ```
 
+`npm start` 會佔用終端機；`oauth:token` 與 `smoke` 請在另一個終端機、於專案目錄執行。
+
 若想自己填設定，先複製範本再編輯：
 
 ```powershell
@@ -87,7 +89,7 @@ notepad config\oauth\config.json
 
 ### `config/oauth/config.json`（外部化設定，已 gitignore）
 
-Client ID 與 Client Secret 只從這個檔案（或 `GCM_OAUTH_CONFIG` 指定的檔案）讀取，**不在原始碼中寫死**。Repo 只追蹤不含密鑰的 `config/oauth/config.example.json`。
+執行時 Client ID 與 Client Secret 只從這個檔案（或 `GCM_OAUTH_CONFIG` 指定的檔案）讀取，**不在原始碼中寫死**；唯一例外是首次升級遷移：新設定檔缺少憑證時會讀取舊 `oauth-credentials.json` 一次（見下方「執行期檔案」）。Repo 只追蹤不含密鑰的 `config/oauth/config.example.json`。
 
 | 欄位 | 型別 | 預設 | 說明 |
 |---|---|---|---|
@@ -95,25 +97,25 @@ Client ID 與 Client Secret 只從這個檔案（或 `GCM_OAUTH_CONFIG` 指定�
 | `clientSecret` | string | 留空自動產生 | 該用戶端的密鑰；16–256 個非空白字元 |
 | `clientName` | string | `Gemini Computer MCP Provisioned CLI Client` | 顯示名稱（最長 120 字元） |
 | `scope` | string | `mcp:tools` | 以空白分隔的 scope，必須是伺服器支援的 subset（目前僅 `mcp:tools`） |
-| `publicUrl` | string | `""`（依 host/port） | OAuth issuer / metadata / resource 使用的公開 origin，例如 `https://mcp.example.com`；走 HTTPS 隧道時必填 |
+| `publicUrl` | string | `""`（依 host/port） | OAuth issuer / metadata / resource 使用的公開 origin，例如 `https://mcp.example.com`；只接受 origin（不可含路徑、query、fragment 或帳密）；走 HTTPS 隧道時必填 |
 | `accessTokenTtlSec` | integer | `3600` | Access token 有效秒數（60–31536000） |
 | `refreshTokenTtlSec` | integer | `2592000` | Refresh token 有效秒數（300–31536000） |
 | `dcrEnabled` | boolean | `true` | 是否開啟 `POST /register` 動態用戶端註冊 |
 | `approvalPassword` | string | `""`（停用瀏覽器同意） | 資源擁有者核准動態用戶端用的密碼；空白表示停用 Authorization Code 同意流程；非空白須 12–256 字元且至少 12 個非空白字元。可用 `GCM_APPROVAL_PASSWORD` 覆寫，不在日誌或同意頁顯示 |
 
-範例（實際值請自行填入，**不要提交到版本控制**）：
+範例（與 `config/oauth/config.example.json` 一致；`clientId` / `clientSecret` 留空會自動產生隨機值，`approvalPassword` 留空表示停用瀏覽器同意。要啟用瀏覽器同意請自行填入長期密碼短語，**不要把填好的檔案提交到版本控制**）：
 
 ```json
 {
-  "clientId": "your-client-id",
-  "clientSecret": "your-client-secret",
-  "clientName": "My MCP CLI Client",
+  "clientId": "",
+  "clientSecret": "",
+  "clientName": "Gemini Computer MCP Provisioned CLI Client",
   "scope": "mcp:tools",
   "publicUrl": "",
   "accessTokenTtlSec": 3600,
   "refreshTokenTtlSec": 2592000,
   "dcrEnabled": true,
-  "approvalPassword": "choose-a-long-passphrase-of-12-plus-chars"
+  "approvalPassword": ""
 }
 ```
 
@@ -146,7 +148,7 @@ Client ID 與 Client Secret 只從這個檔案（或 `GCM_OAUTH_CONFIG` 指定�
 | `GCM_MAX_TIMEOUT_SEC` | `600` | shell 工具逾時上限（秒） |
 | `GCM_PWSH` | 自動尋找 `pwsh.exe` | PowerShell 7 執行檔路徑 |
 | `GCM_GIT_BASH` | 自動尋找 `bash.exe` | Git Bash 路徑 |
-| `GCM_WSL` / `GCM_WSL_DISTRO` | 自動尋找 `wsl.exe` / 系統預設發行版 | WSL 執行檔與預設發行版（未指定時不傳 `-d`，由 `wsl.exe` 使用使用者預設散佈版） |
+| `GCM_WSL` / `GCM_WSL_DISTRO` | 自動尋找 `wsl.exe` / 系統預設發行版 | WSL 執行檔與預設發行版（未指定時不傳 `-d`，由 `wsl.exe` 使用使用者預設發行版） |
 | `GCM_AGY` | 自動尋找 `agy.exe` | Antigravity CLI 路徑 |
 | `GCM_DSH_EXE` / `GCM_DSH_CLI` | 自動尋找 DeepSeek Harness 安裝位置 / 由執行檔位置推導 | `dsh` 的 Electron 執行檔與 `cli.js` 路徑；非標準安裝位置時請設定 |
 
@@ -158,7 +160,7 @@ Client ID 與 Client Secret 只從這個檔案（或 `GCM_OAUTH_CONFIG` 指定�
 | `oauth-store.json` | 註冊的 clients（secret 以 scrypt hash）與 access/refresh tokens（SHA-256 hash） | 不存明文 token/secret |
 | `oauth-token.json` | `oauth-cli.js token` 最近一次取得的 access token | 執行期快取，含明文 token（POSIX 0600），可隨時刪除 |
 | `logs/audit.jsonl` | 每次工具呼叫的時間、工具、cwd、指令前 300 字、exit code、耗時、輸出字元數 | 可能含敏感指令內容 |
-| `oauth-credentials.json` | v0.2 舊格式（legacy） | v0.3 僅在首次升級且新設定檔不存在時讀取一次；遷移後可刪除；`.gcm-token` 亦已淘汰 |
+| `oauth-credentials.json` | v0.2 舊格式（legacy） | v0.3 僅在新設定檔缺少 `clientId` / `clientSecret` 時作為首次升級遷移讀取一次；遷移後可刪除；`.gcm-token` 亦已淘汰 |
 
 ---
 
@@ -186,8 +188,8 @@ npm start          # node src/server.js --http
 | GET | `/.well-known/oauth-authorization-server` | RFC 8414 Authorization Server Metadata |
 | POST | `/register`（別名 `/oauth/register`） | RFC 7591 動態註冊（可用 config `dcrEnabled:false` 或 `GCM_OAUTH_DISABLE_DCR=1` 關閉） |
 | GET | `/oauth/authorize` | Authorization Code + PKCE S256 同意頁 |
-| POST | `/oauth/authorize` | 同意頁送出（`request_id` + `csrf` + `decision`） |
-| POST | `/oauth/token` | `authorization_code`、`refresh_token`、`client_credentials` |
+| POST | `/oauth/authorize` | 同意頁送出（`request_id` + `csrf` + `decision` + 核准時的 `approval_password`） |
+| POST | `/oauth/token` | `authorization_code`、`refresh_token`、`client_credentials`（僅限 provisioned client） |
 | POST | `/oauth/revoke` | RFC 7009 撤銷 |
 | POST | `/oauth/introspect` | RFC 7662 查詢 |
 | POST | `/mcp` | MCP Streamable HTTP（需 `Authorization: Bearer <access_token>`） |
@@ -203,7 +205,7 @@ npm start          # node src/server.js --http
 4. 透過 `registration_endpoint` 動態註冊（僅限 `authorization_code` / `refresh_token` 用戶端；`client_credentials` 永遠只保留給 provisioned client），或使用既有 `client_id`。
 5. 開 `/oauth/authorize`（`response_type=code`、`redirect_uri`、`code_challenge`、`code_challenge_method=S256`、`state`、`scope=mcp:tools`、`resource=<publicUrl>/mcp`）。
 6. 使用者在瀏覽器同意頁核對資料、**輸入伺服器核准密碼**後按「允許」→ redirect 回 `redirect_uri?code=...&state=...&iss=...`。只有 CSRF token 不足以核准；核准密碼不會顯示在頁面或日誌。
-7. `POST /oauth/token`（`grant_type=authorization_code`、`code`、`redirect_uri`、`code_verifier`）取得 access token + refresh token。
+7. `POST /oauth/token`（`grant_type=authorization_code`、`code`、`redirect_uri`、`code_verifier`，並以 `client_id` / `client_secret` 驗證用戶端；public client 只需 `client_id`）取得 access token + refresh token。
 8. 以 `Authorization: Bearer <access_token>` 呼叫 `POST /mcp`。
 
 授權碼 300 秒、單次使用；refresh token 每次使用即輪替，舊 token 重放會得到 `invalid_grant`。
@@ -253,7 +255,7 @@ MCP 的方向是「AI 客戶端 → MCP 伺服器」。`gemini.google.com` 不�
 
 ### 方法 B：Gemini 原生 Custom app（Connected Apps／Developer Mode）
 
-Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性依 Google 帳號、所在地區與方案而定（請查閱 Google Connected Apps 官方文件）。本專案的 OAuth 2.1 已符合其 metadata/DCR/Authorize Code + PKCE 流程：
+Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性依 Google 帳號、所在地區與方案而定（請查閱 Google Connected Apps 官方文件）。本專案提供其所需的 metadata / DCR / Authorization Code + PKCE 流程（實際相容性與可用性仍以 Google 平台為準）：
 
 1. 準備把本機 `http://127.0.0.1:7391` 對外的 **HTTPS 隧道**（例如 cloudflared / ngrok / Tailscale Funnel 等；本專案不內建）。
 2. 在 `config/oauth/config.json` 設定 `publicUrl: "https://<你的公開網域>"`，以及至少 12 字元的 `approvalPassword`（或啟動時設環境變數 `GCM_PUBLIC_URL` / `GCM_APPROVAL_PASSWORD`），然後重啟伺服器。
@@ -275,15 +277,15 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 |---|---|---|
 | `pwsh` | 以 PowerShell 7（`pwsh.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command`）執行；前置 UTF-8 設定。不使用 Windows PowerShell 5.1 | 60s / 600s |
 | `git_bash` | 以 Git Bash（`bash.exe -c`）執行 Unix 風格指令 | 60s / 600s |
-| `wsl` | 以 `wsl.exe -d <distro> -- bash -lc` 在 WSL 發行版執行 Linux 指令 | 60s / 600s |
+| `wsl` | 以 `wsl.exe [-d <distro>] -- bash -lc` 在 WSL 發行版執行 Linux 指令；未指定 `distro` 時使用系統預設發行版 | 60s / 600s |
 | `run_command` | 通用 shell selector：`pwsh` / `gitbash` / `wsl` | 60s / 600s |
 | `agy` | 以 `agy.exe -p <prompt> --output-format text` 非互動模式委派任務；可選 `skip_permissions` | 300s / 1800s |
-| `dsh` | 以 DeepSeek Harness headless 執行單一任務；prompt 經 stdin 傳入 | 300s / 1800s |
-| `environment_info` | 唯讀：回傳 OS、Node 版本、預設 cwd、允許根目錄、各執行檔路徑 | 即時 |
+| `dsh` | 以 DeepSeek Harness headless（`--approval-policy never`，非互動自動執行）執行單一任務；prompt 經 stdin 傳入 | 300s / 1800s |
+| `environment_info` | 唯讀：回傳 OS、Node 版本、預設 cwd、允許根目錄、各工具執行檔的路徑或偵測結果 | 即時 |
 
 - 回應包含 `status=OK|FAILED|TIMED OUT|SPAWN ERROR`、`exit_code`、`duration_ms`、`stdout`、`stderr`。
-- 非零 exit、逾時或 spawn 失敗會令 MCP 結果 `isError: true`，但仍回傳完整輸出供判斷。
-- 輸出上限預設每串流 120,000 字元；逾時會以 `taskkill /T /F` 終止整個 process tree。
+- 非零 exit、逾時或 spawn 失敗會令 MCP 結果 `isError: true`，但仍回傳已擷取的 stdout/stderr 供判斷（受輸出上限截斷）。
+- 輸出上限預設每串流 120,000 字元（`GCM_MAX_OUTPUT_CHARS` 可調）；逾時會以 `taskkill /T /F` 終止整個 process tree。
 - 工具 JSON Schema 不使用 `$schema`、`additionalProperties`、`$defs`、`const`、`$ref`，以相容較嚴格的 connector schema 驗證器。
 - 每個工具的可用性取決於對應執行檔是否安裝：`agy` 需要有效帳號額度；`dsh` headless 需要可用的模型憑證（例如在啟動環境中設好 `DEEPSEEK_API_KEY`，實際依你的 DSH 安裝而定）。
 
@@ -292,7 +294,7 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 ## 測試
 
 ```powershell
-npm test                # 隔離測試：設定檔驗證 + OAuth 安全回歸 + stdio smoke
+npm test                # 隔離測試（需要 PowerShell 7）：設定檔驗證 + OAuth 安全回歸 + stdio smoke
 npm run test:config     # 驗證 Client ID/Secret/approvalPassword 由 config/oauth/config.json 控制
 npm run test:security   # OAuth 安全回歸：同意密碼、DCR、輪替撤銷、store 損壞、子行程環境
 npm run oauth:smoke     # OAuth 2.1 端到端（需先啟動 HTTP 伺服器，且已設 approvalPassword）
@@ -301,11 +303,11 @@ npm run smoke:stdio     # stdio 傳輸（需要 PowerShell 7）
 npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 ```
 
-- `test/config-adjust.mjs`：以 `GCM_OAUTH_CONFIG` / `GCM_OAUTH_STORE` 指向專案 `logs/`（已 gitignore）內的暫存目錄，驗證自動產生、範本留空自動填入、手動修改 Client ID/Secret/TTL/publicUrl/dcrEnabled/approvalPassword 後即生效、非法設定（含過短核准密碼、publicUrl 帶路徑）明確報錯、原始碼無硬編碼密鑰。
-- `test/security.mjs`：自行以隨機 loopback 埠與暫存 config/store 啟動伺服器，驗證 DCR 不可申請 `client_credentials`、無/錯/正確核准密碼的授權結果、未設核准密碼時 fail-closed、`provision --force` 立即撤銷舊 token、OAuth store 損壞時回 500 且不覆寫檔案、`BASE_CHILD_ENV` 實際傳入子行程。`test:security` 需要 PowerShell 7。
+- `test/config-adjust.mjs`：以 `GCM_OAUTH_CONFIG` / `GCM_OAUTH_STORE` 指向專案 `logs/`（已 gitignore）內的暫存目錄，驗證自動產生、範本留空自動填入、手動修改 Client ID/Secret/TTL/publicUrl/dcrEnabled/approvalPassword 後即生效、非法設定（含過短核准密碼、publicUrl 帶路徑、無效埠號）明確報錯、原始碼無硬編碼密鑰，以及 Git Bash 不會誤選 System32/WindowsApps 的 WSL bash stub、DSH CLI 路徑由執行檔位置推導。
+- `test/security.mjs`：自行以隨機 loopback 埠與暫存 config/store 啟動伺服器，驗證 DCR 不可申請 `client_credentials`、無/錯/正確核准密碼的授權結果、未設核准密碼時 fail-closed、`provision --force` 與 `revoke-all` 立即撤銷舊 token、OAuth store 損壞時回 500 且不覆寫檔案、`BASE_CHILD_ENV` 實際傳入子行程。`test:security` 需要 PowerShell 7。
 - `test/oauth-smoke.mjs`（對執行中的伺服器）：metadata、401 challenge、DCR（public/confidential）、PKCE 錯誤與授權碼重放、refresh 輪替與重放、撤銷、introspection、`client_credentials`、舊靜態 token 拒絕等；同意流程需要伺服器與測試端使用同一個已設定的核准密碼。
 - `test/smoke.mjs`（對執行中的伺服器）：以 `config/oauth/config.json` 的用戶端向 `/oauth/token` 取得 token，再透過官方 MCP SDK 呼叫工具；對缺少的可選工具（`git_bash`、`wsl`）會略過，PowerShell 7 存在時測試非零 exit 與逾時。
-- `test/stdio-smoke.mjs`：spawn `node src/server.js --stdio`，驗證工具清單、`environment_info` 與 `pwsh` 呼叫；不要求安裝 `agy` 或 `dsh`。
+- `test/stdio-smoke.mjs`：以暫存 `GCM_OAUTH_CONFIG` spawn `node src/server.js --stdio`，驗證工具清單、`environment_info` 與 `pwsh` 呼叫；不要求安裝 `agy` 或 `dsh`，也不碰真實設定檔。
 
 ---
 
@@ -333,7 +335,7 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 │  ├─ server.js                # CLI（--http / --stdio）與路由
 │  ├─ oauth.js                 # OAuth 2.1 端點 + /mcp 保護中介層
 │  ├─ oauth-store.js           # 持久化（hash）、config → store 同步
-│  ├─ oauth-cli.js             # provision / token / config-path CLI
+│  ├─ oauth-cli.js             # provision / token / revoke-all / config-path CLI
 │  ├─ tools.js                 # MCP 工具定義
 │  ├─ runner.js                # 子行程執行、逾時、輸出上限、稽核
 │  └─ config.js                # 路徑解析、OAuth 設定檔載入/驗證
@@ -374,7 +376,7 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 **0.1.0 → 0.3.0（或 0.2.0 → 0.3.0）**
 
 1. 拉取新版本並執行 `npm install`。
-2. 啟動伺服器：第一次啟動會自動建立 `config/oauth/config.json`。若你是從 v0.2 升級且 `config/oauth/config.json` 不存在，會自動把舊 `oauth-credentials.json` 的 `clientId`/`clientSecret` 遷移到新設定檔（只遷移一次）；v0.1 的 `.gcm-token` 不被沿用。
+2. 啟動伺服器：第一次啟動會自動建立 `config/oauth/config.json`。若你是從 v0.2 升級且新設定檔缺少 `clientId` / `clientSecret`（不存在或複製了空白範本），會自動把舊 `oauth-credentials.json` 的 `clientId`/`clientSecret` 遷移到新設定檔（只遷移一次）；v0.1 的 `.gcm-token` 不被沿用。
 3. 檢查 `config/oauth/config.json`（或修改後執行 `npm run oauth:provision`）。若使用瀏覽器 Authorization Code（Gemini 原生 Custom app），另外設定至少 12 字元的 `approvalPassword`；未設定時瀏覽器同意會回 403，屬預期行為。
 4. 執行 `npm run oauth:token` 取得新 access token；呼叫端改帶 `Authorization: Bearer <accessToken>`。
 5. 確認瀏覽器橋接（SuperAssistant → proxy 3006 → stdio）仍正常；原生 Custom app 需先設定 `publicUrl` / `GCM_PUBLIC_URL` 與 HTTPS 隧道。
@@ -385,7 +387,7 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 ## 貢獻
 
 1. 先開 issue 討論變更方向。
-2. 遵循現有程式風格（ESM、Node >= 22、無額外框架）。
+2. 遵循現有程式風格（ESM、Node >= 22、不引入建置步驟或額外測試框架）。
 3. 提交前執行 `npm test`（隔離測試）；若本機環境有啟動 HTTP 伺服器，另外執行 `npm run oauth:smoke`（需先設好核准密碼）與 `npm run smoke`。
 4. **不要提交** `config/oauth/config.json`、`oauth-token.json`、`oauth-store.json`、`oauth-credentials.json`、`logs/` 或任何真實 token/密碼。
 
@@ -393,4 +395,4 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 
 ## 授權
 
-專案文件與原始碼沒有內嵌任何個人密鑰或個人專屬路徑；Windows 標準安裝路徑（`Program Files`、`LOCALAPPDATA`）與 `PATH` 會自動尋找，亦可用環境變數覆寫。散布、修改與使用條款見 [LICENSE](LICENSE)（MIT License，Copyright (c) 2026 gemini-computer-mcp contributors）。
+專案文件與原始碼沒有內嵌任何個人密鑰或個人專屬路徑；Windows 標準安裝路徑（`Program Files`、`LOCALAPPDATA`）與 `PATH` 會自動尋找，亦可用環境變數覆寫。散布、修改與使用條款見 [LICENSE](LICENSE)（MIT License，Copyright (c) 2026 Kwan9）。

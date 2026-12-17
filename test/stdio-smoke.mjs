@@ -2,13 +2,27 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { fileURLToPath } from 'node:url';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const serverEntry = fileURLToPath(new URL('../src/server.js', import.meta.url));
+// Use a throwaway config/store so this smoke test never creates the real gitignored runtime files.
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gcm-stdio-smoke-'));
+process.on('exit', () => {
+  try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best effort */ }
+});
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [serverEntry, '--stdio'],
   cwd: fileURLToPath(new URL('..', import.meta.url)),
-  env: { ...process.env },
+  env: {
+    ...process.env,
+    GCM_OAUTH_CONFIG: path.join(tempDir, 'config.json'),
+    GCM_OAUTH_STORE: path.join(tempDir, 'oauth-store.json'),
+    GCM_OAUTH_TOKEN_CACHE: path.join(tempDir, 'oauth-token.json'),
+    GCM_OAUTH_CREDENTIALS: path.join(tempDir, 'legacy-none.json'),
+  },
   stderr: 'pipe',
 });
 transport.stderr?.on('data', (d) => process.stderr.write('[server stderr] ' + d));

@@ -161,7 +161,7 @@ function shellTools(executor) {
       name: 'pwsh',
       title: 'Run PowerShell 7 command',
       description:
-        'Run a PowerShell 7 (pwsh, never Windows PowerShell 5.1) command on the local Windows machine and return exit code, stdout and stderr. Output is UTF-8 and capped at 120k chars. Default timeout 60s, max 600s.',
+        'Run a PowerShell 7 (pwsh, never Windows PowerShell 5.1) command on the local Windows machine and return exit code, stdout and stderr. Output is UTF-8 and capped per stream (default 120k chars). Default timeout 60s, max 600s.',
       inputSchema: {
         type: 'object',
         properties: { command: { type: 'string', description: 'PowerShell 7 command or script text to execute.' }, ...COMMON_PROPS },
