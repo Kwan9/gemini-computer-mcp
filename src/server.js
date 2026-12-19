@@ -10,6 +10,7 @@ import {
 } from './config.js';
 import { TOOLS, TOOL_INDEX } from './tools.js';
 import { registerOAuthRoutes, requireOAuth } from './oauth.js';
+import { registerSettingsRoutes } from './settings.js';
 import { ensureProvisionedClient } from './oauth-store.js';
 
 const INSTRUCTIONS = [
@@ -96,6 +97,9 @@ function startHttp() {
       mode: MCP_MODE,
     });
   });
+
+  // Settings page for workspace folders and authorization modes.
+  registerSettingsRoutes(app);
 
   // OAuth 2.1 authorization server endpoints + discovery metadata.
   registerOAuthRoutes(app);

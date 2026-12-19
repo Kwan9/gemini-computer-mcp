@@ -89,6 +89,15 @@ notepad config\oauth\config.json
 
 ## 設定
 
+### 設定頁面（`/settings`）
+
+啟動 HTTP 伺服器後，可在瀏覽器開啟 `http://127.0.0.1:7391/settings`（埠號依 `GCM_PORT` 而定），以圖形介面管理 workspace 資料夾與授權模式，不必直接編輯設定檔：
+
+- 可新增／移除 workspace 資料夾（須為本機存在的絕對路徑，最多 32 個），並逐一指定 `read-only`／`edit`／`allow-all` 模式；亦可修改全域預設模式。
+- 存取控制：已設定 `approvalPassword` 時，須以該核准密碼登入（session cookie 為 HttpOnly、SameSite=Strict，表單具 CSRF 防護，登入失敗有速率限制）；尚未設定核准密碼時，設定頁僅允許本機直連，經公開隧道轉發的請求會被拒絕。
+- 儲存後寫入本機 `config/oauth/config.json`（保留其他欄位）；**重新啟動伺服器**後生效。若已設定環境變數 `GCM_MODE`／`GCM_WORKSPACE_ROOTS`，其優先順序高於設定檔，頁面會顯示提醒。
+- 設定頁不顯示 Client Secret、核准密碼或其他密鑰；請勿將設定頁公開至不受信任的網路。
+
 ### `config/oauth/config.json`（外部化設定，已 gitignore）
 
 執行時 Client ID 與 Client Secret 只從這個檔案（或 `GCM_OAUTH_CONFIG` 指定的檔案）讀取，**不在原始碼中寫死**；唯一例外是首次升級遷移：新設定檔缺少憑證時會讀取舊 `oauth-credentials.json` 一次（見下方「執行期檔案」）。Repo 只追蹤不含密鑰的 `config/oauth/config.example.json`。
@@ -334,6 +343,7 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 ```powershell
 npm test                # 隔離測試（需要 PowerShell 7）：設定檔驗證 + OAuth 安全回歸 + workspace + stdio smoke
 npm run test:workspace  # workspace roots/list/read 與跳出 root／敏感檔拒讀
+npm run test:settings   # 設定頁登入／CSRF／儲存 workspace 與模式
 npm run test:config     # 驗證 Client ID/Secret/approvalPassword 由 config/oauth/config.json 控制
 npm run test:security   # OAuth 安全回歸：同意密碼、DCR、輪替撤銷、store 損壞、子行程環境
 npm run oauth:smoke     # OAuth 2.1 端到端（需先啟動 HTTP 伺服器，且已設 approvalPassword）

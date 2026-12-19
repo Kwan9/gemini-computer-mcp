@@ -224,6 +224,18 @@ export function ensureOAuthConfig({ rotate = false } = {}) {
   return config;
 }
 
+/**
+ * Persist workspace folders and the global mode from the settings page,
+ * preserving every other config field. The running server keeps its loaded
+ * values; a restart applies the saved settings.
+ */
+export function updateWorkspaceSettings({ mode, workspaceRoots }) {
+  const current = ensureOAuthConfig();
+  const config = normalizeOAuthConfig({ ...current, mode, workspaceRoots });
+  writeOAuthConfig(config);
+  return config;
+}
+
 const INITIAL_OAUTH_CONFIG = ensureOAuthConfig();
 export const OAUTH_CLIENT_ID = INITIAL_OAUTH_CONFIG.clientId;
 export const OAUTH_CLIENT_SECRET = INITIAL_OAUTH_CONFIG.clientSecret;
