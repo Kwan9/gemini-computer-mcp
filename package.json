@@ -14,7 +14,7 @@
     "smoke": "node test/smoke.mjs",
     "smoke:stdio": "node test/stdio-smoke.mjs",
     "smoke:all": "node test/smoke.mjs --all",
-    "test": "node test/config-adjust.mjs && node test/security.mjs && node test/workspace.mjs && node test/settings.mjs && node test/stdio-smoke.mjs",
+    "test": "node test/config-adjust.mjs && node test/security.mjs && node test/workspace.mjs && node test/workspace-admin.mjs && node test/settings.mjs && node test/stdio-smoke.mjs && node test/new-features.mjs",
     "test:config": "node test/config-adjust.mjs",
     "test:security": "node test/security.mjs",
     "oauth:provision": "node src/oauth-cli.js provision",
@@ -23,7 +23,9 @@
     "oauth:smoke": "node test/oauth-smoke.mjs",
     "oauth:config-path": "node src/oauth-cli.js config-path",
     "test:workspace": "node test/workspace.mjs",
-    "test:settings": "node test/settings.mjs"
+    "test:settings": "node test/settings.mjs",
+    "test:workspace-admin": "node test/workspace-admin.mjs",
+    "test:new": "node test/new-features.mjs"
   },
   "engines": {
     "node": ">=22"

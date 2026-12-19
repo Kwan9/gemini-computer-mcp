@@ -38,6 +38,9 @@
 
 ### Added
 
+- 新增即時切換 workspace／授權模式的 MCP 工具 `workspace_set_mode`／`workspace_add`／`workspace_remove`：不必開設定頁或重啟伺服器，在 MCP 客戶端經使用者核准後即可切換全域或單一 workspace 的模式（`read-only`／`edit`／`allow-all`）、新增已存在的資料夾（絕對路徑，拒絕檔案系統根目錄，預設 `read-only`）或移除 workspace 設定（不刪除資料夾）。三個工具在任何模式都列出，標記 `destructiveHint` 並要求 `confirm: true`；變更寫入 gitignored 的 `config/oauth/config.json`（保留其他欄位、回應不含密鑰）並立即生效，工具清單隨模式更新並發送 `tools/list_changed` 通知。環境變數 `GCM_MODE`／`GCM_WORKSPACE_ROOTS` 覆寫的項目會拒絕即時修改，避免改了卻不生效。
+- 設定頁（`/settings`）儲存與直接編輯設定檔的 `mode`／`workspaceRoots` 改為熱載入：伺服器在下一次列出／呼叫工具時重新讀取這兩個欄位，無須重啟；設定檔損壞時保留上一次的有效值並記錄警告。其他設定欄位仍須重啟。
+- `test/workspace-admin.mjs`（`npm run test:workspace-admin`，已納入 `npm test`）：驗證即時切換、持久化、工具清單反映模式、外部編輯熱載入與安全拒絕（未確認、相對路徑、不存在資料夾、檔案、檔案系統根目錄、非法模式）。
 - 新增 `node src/oauth-cli.js revoke-all`（`npm run oauth:revoke-all`）一次撤銷 store 內全部 access/refresh token；更換 `approvalPassword` 後可立即清除既有授權，README 已註明更換密碼本身不會使已簽發 token 失效。
 - `test/security.mjs`（`npm run test:security`）：以隨機 loopback 埠及系統暫存 config/store 自我啟動伺服器，覆蓋 DCR 權限、同意密碼 fail-closed、錯誤密碼、核准流程、輪替撤銷、store 損壞、子行程環境變數。
 - `npm test`：依序執行設定測試、安全回歸測試與 stdio smoke（需要 PowerShell 7）。
