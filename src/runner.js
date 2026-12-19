@@ -6,6 +6,75 @@ import { LOG_DIR, AUDIT_LOG, MAX_OUTPUT_CHARS, BASE_CHILD_ENV } from './config.j
 
 const isWin = process.platform === 'win32';
 
+/** Strip server-only secret environment variables before spawning child processes. */
+const STRIPPED_ENV_RE = /^(GCM_APPROVAL_PASSWORD|GCM_CLIENT_SECRET|GCM_OAUTH_.*|OAUTH_.*)$/i;
+
+export function buildChildEnv(extraEnv = {}) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v === undefined) continue;
+    if (STRIPPED_ENV_RE.test(k)) continue;
+    env[k] = v;
+  }
+  return { ...env, ...BASE_CHILD_ENV, ...extraEnv };
+}
+
+/** Mask common credential/token patterns before writing audit logs. */
+export function redactSecrets(value) {
+  if (typeof value === 'string') {
+    return value
+      .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
+      .replace(/\b(gcm_cs_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED]')
+      .replace(/((?:password|passwd|secret|token|api[_-]?key|DEEPSEEK_API_KEY|GCM_APPROVAL_PASSWORD)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[REDACTED]');
+  }
+  if (Array.isArray(value)) return value.map(redactSecrets);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = redactSecrets(v);
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Bounded string buffer that keeps head (60%) + tail (40%) when total output exceeds maxChars,
+ * ensuring both initial context and trailing error summaries are preserved.
+ */
+export function createCappedBuffer(maxChars = MAX_OUTPUT_CHARS) {
+  const limit = Math.max(200, Math.floor(maxChars));
+  const headLimit = Math.floor(limit * 0.6);
+  const tailLimit = Math.max(80, limit - headLimit);
+  let head = '';
+  let tail = '';
+  let total = 0;
+
+  return {
+    append(text) {
+      if (!text) return;
+      total += text.length;
+      if (head.length < headLimit) {
+        const take = Math.min(text.length, headLimit - head.length);
+        head += text.slice(0, take);
+        const rest = text.slice(take);
+        if (rest) {
+          tail += rest;
+          if (tail.length > tailLimit) tail = tail.slice(tail.length - tailLimit);
+        }
+      } else {
+        tail += text;
+        if (tail.length > tailLimit) tail = tail.slice(tail.length - tailLimit);
+      }
+    },
+    get total() { return total; },
+    get truncated() { return total > head.length + tail.length; },
+    toString() {
+      if (total <= head.length + tail.length) return head + tail;
+      const omitted = total - head.length - tail.length;
+      return `${head}\n...[truncated ${omitted} chars; showing head ${head.length} + tail ${tail.length} of ${total} chars]...\n${tail}`;
+    },
+  };
+}
+
 export function killTree(child) {
   if (!child || child.exitCode !== null) return;
   if (isWin && child.pid) {
@@ -26,7 +95,8 @@ export function killTree(child) {
 export function audit(entry) {
   try {
     fs.mkdirSync(LOG_DIR, { recursive: true });
-    fs.appendFileSync(AUDIT_LOG, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', 'utf8');
+    const sanitized = redactSecrets({ ts: new Date().toISOString(), ...entry });
+    fs.appendFileSync(AUDIT_LOG, JSON.stringify(sanitized) + '\n', 'utf8');
   } catch {
     // auditing must never break tool execution
   }
@@ -34,7 +104,8 @@ export function audit(entry) {
 
 /**
  * Spawn a process without a shell, capture UTF-8 stdout/stderr (preserving multi-byte
- * characters split across chunks via StringDecoder), enforce timeout, cancellation and output cap.
+ * characters split across chunks via StringDecoder and keeping head+tail on truncation),
+ * strip server-only secrets from env, enforce timeout and cancellation.
  * Returns a plain result object; never throws for non-zero exits.
  */
 export function runProcess({
@@ -63,7 +134,7 @@ export function runProcess({
     try {
       child = spawn(file, args, {
         cwd,
-        env: { ...process.env, ...BASE_CHILD_ENV, ...env },
+        env: buildChildEnv(env),
         windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -81,10 +152,8 @@ export function runProcess({
 
     const stdoutDecoder = new StringDecoder('utf8');
     const stderrDecoder = new StringDecoder('utf8');
-    let stdout = '';
-    let stderr = '';
-    let stdoutTotal = 0;
-    let stderrTotal = 0;
+    const stdoutBuf = createCappedBuffer(MAX_OUTPUT_CHARS);
+    const stderrBuf = createCappedBuffer(MAX_OUTPUT_CHARS);
     let timedOut = false;
     let cancelled = false;
     let spawnError = null;
@@ -92,21 +161,6 @@ export function runProcess({
     let exitCode = null;
     let signal = null;
     let hardStopTimer = null;
-
-    const appendStdout = (text) => {
-      if (!text) return;
-      stdoutTotal += text.length;
-      if (stdout.length < MAX_OUTPUT_CHARS) {
-        stdout += text.slice(0, MAX_OUTPUT_CHARS - stdout.length);
-      }
-    };
-    const appendStderr = (text) => {
-      if (!text) return;
-      stderrTotal += text.length;
-      if (stderr.length < MAX_OUTPUT_CHARS) {
-        stderr += text.slice(0, MAX_OUTPUT_CHARS - stderr.length);
-      }
-    };
 
     const onAbort = () => {
       if (settled || cancelled) return;
@@ -122,20 +176,24 @@ export function runProcess({
       if (hardStopTimer) clearTimeout(hardStopTimer);
       if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
       // Flush any trailing multi-byte UTF-8 bytes held in the decoders.
-      appendStdout(stdoutDecoder.end());
-      appendStderr(stderrDecoder.end());
+      stdoutBuf.append(stdoutDecoder.end());
+      stderrBuf.append(stderrDecoder.end());
+      const stdout = stdoutBuf.toString();
+      const stderr = stderrBuf.toString();
       const durationMs = Date.now() - startedAt;
       const result = {
         ok: !spawnError && !timedOut && !cancelled && exitCode === 0,
         exitCode, signal, stdout, stderr, timedOut, cancelled, durationMs, spawnError,
-        stdoutTruncated: stdoutTotal > stdout.length,
-        stderrTruncated: stderrTotal > stderr.length,
-        stdoutTotal, stderrTotal, id,
+        stdoutTruncated: stdoutBuf.truncated,
+        stderrTruncated: stderrBuf.truncated,
+        stdoutTotal: stdoutBuf.total,
+        stderrTotal: stderrBuf.total,
+        id,
       };
       audit({
         tool, event: cancelled ? 'cancelled' : 'call', commandPreview: String(commandPreview).slice(0, 300), cwd,
         exitCode, signal, timedOut, cancelled, durationMs,
-        stdoutChars: stdoutTotal, stderrChars: stderrTotal,
+        stdoutChars: stdoutBuf.total, stderrChars: stderrBuf.total,
       });
       resolve(result);
     };
@@ -152,8 +210,8 @@ export function runProcess({
       if (abortSignal.aborted) onAbort();
     }
 
-    child.stdout.on('data', (chunk) => appendStdout(stdoutDecoder.write(chunk)));
-    child.stderr.on('data', (chunk) => appendStderr(stderrDecoder.write(chunk)));
+    child.stdout.on('data', (chunk) => stdoutBuf.append(stdoutDecoder.write(chunk)));
+    child.stderr.on('data', (chunk) => stderrBuf.append(stderrDecoder.write(chunk)));
     child.on('error', (err) => {
       spawnError = String(err && err.message ? err.message : err);
       finish();
@@ -187,12 +245,12 @@ export function formatResult(result, label) {
   if (result.stdout) {
     lines.push('--- stdout ---');
     lines.push(result.stdout);
-    if (result.stdoutTruncated) lines.push(`...[stdout truncated: showing ${result.stdout.length} of ${result.stdoutTotal} chars]`);
+    if (result.stdoutTruncated) lines.push(`...[stdout truncated: kept head+tail from ${result.stdoutTotal} chars]`);
   }
   if (result.stderr) {
     lines.push('--- stderr ---');
     lines.push(result.stderr);
-    if (result.stderrTruncated) lines.push(`...[stderr truncated: showing ${result.stderr.length} of ${result.stderrTotal} chars]`);
+    if (result.stderrTruncated) lines.push(`...[stderr truncated: kept head+tail from ${result.stderrTotal} chars]`);
   }
   if (!result.stdout && !result.stderr) lines.push('(no output)');
   if (result.cancelled) lines.push('NOTE: process was cancelled by client.');

@@ -8,7 +8,7 @@ import {
 } from './config.js';
 import crypto from 'node:crypto';
 import { runProcess, formatResult, audit } from './runner.js';
-import { startJob, getJobStatus, listJobs, getJobOutput, killJob } from './jobs.js';
+import { startJob, getJobStatus, waitForJob, listJobs, getJobOutput, killJob, cleanupJobs } from './jobs.js';
 
 const COMMON_PROPS = {
   cwd: { type: 'string', description: 'Optional working directory (absolute path, or relative to the server default cwd).' },
@@ -42,6 +42,24 @@ function missingBinary(name, hint) {
 }
 
 const PWSH_PRELUDE = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; ";
+
+async function runWithProgress(label, onProgress, fn) {
+  if (typeof onProgress !== 'function') return fn();
+  const started = Date.now();
+  onProgress(0, 1, `Starting ${label}...`);
+  const timer = setInterval(() => {
+    const sec = Math.floor((Date.now() - started) / 1000);
+    onProgress(Math.min(0.95, 0.05 + sec * 0.01), 1, `Running ${label} (${sec}s elapsed)...`);
+  }, 500);
+  if (typeof timer.unref === 'function') timer.unref();
+  try {
+    const result = await fn();
+    onProgress(1, 1, `Finished ${label}.`);
+    return result;
+  } finally {
+    clearInterval(timer);
+  }
+}
 
 function buildInvocation(kind, opts = {}) {
   if (kind === 'pwsh') {
@@ -91,6 +109,7 @@ function buildInvocation(kind, opts = {}) {
   if (kind === 'dsh') {
     if (!DSH.exe || !DSH.cli) return { error: 'DeepSeek Harness CLI launcher was not found; set GCM_DSH_EXE and GCM_DSH_CLI.' };
     const args = ['--expose-internals', DSH.cli, '--profile', 'headless', '--approval-policy', 'never'];
+    if (opts.jsonEvents) args.push('--json');
     if (opts.sessionId) args.push('--session-id', opts.sessionId);
     args.push('-');
     return {
@@ -123,31 +142,35 @@ export function classifyAgyError(result) {
   return { category, exitCode: result.exitCode ?? null, durationMs: result.durationMs ?? 0, summary: firstLine.slice(0, 300) };
 }
 
-async function runPwsh(command, { cwd, timeoutSec, toolName = 'pwsh', signal }) {
+async function runPwsh(command, { cwd, timeoutSec, toolName = 'pwsh', signal, onProgress }) {
   const spec = buildInvocation('pwsh', { command });
   if (spec.error) return missingBinary(toolName, spec.error);
-  const res = await runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, timeoutMs: timeoutSec * 1000, tool: toolName, commandPreview: spec.commandPreview, signal });
+  const res = await runWithProgress(spec.label, onProgress, () =>
+    runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, timeoutMs: timeoutSec * 1000, tool: toolName, commandPreview: spec.commandPreview, signal }));
   return { text: formatResult(res, spec.label), isError: !res.ok };
 }
 
-async function runGitBash(command, { cwd, timeoutSec, toolName = 'git_bash', signal }) {
+async function runGitBash(command, { cwd, timeoutSec, toolName = 'git_bash', signal, onProgress }) {
   const spec = buildInvocation('gitbash', { command });
   if (spec.error) return missingBinary(toolName, spec.error);
-  const res = await runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, timeoutMs: timeoutSec * 1000, tool: toolName, commandPreview: spec.commandPreview, signal });
+  const res = await runWithProgress(spec.label, onProgress, () =>
+    runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, timeoutMs: timeoutSec * 1000, tool: toolName, commandPreview: spec.commandPreview, signal }));
   return { text: formatResult(res, spec.label), isError: !res.ok };
 }
 
-async function runWsl(command, { cwd, timeoutSec, distro, toolName = 'wsl', signal }) {
+async function runWsl(command, { cwd, timeoutSec, distro, toolName = 'wsl', signal, onProgress }) {
   const spec = buildInvocation('wsl', { command, distro });
   if (spec.error) return { text: `[${toolName}] ERROR: ${spec.error}`, isError: true };
-  const res = await runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, timeoutMs: timeoutSec * 1000, tool: toolName, commandPreview: spec.commandPreview, signal });
+  const res = await runWithProgress(spec.label, onProgress, () =>
+    runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, timeoutMs: timeoutSec * 1000, tool: toolName, commandPreview: spec.commandPreview, signal }));
   return { text: formatResult(res, spec.label), isError: !res.ok };
 }
 
-async function runAgy(prompt, { cwd, timeoutSec, skipPermissions, signal }) {
+async function runAgy(prompt, { cwd, timeoutSec, skipPermissions, signal, onProgress }) {
   const spec = buildInvocation('agy', { prompt, skipPermissions });
   if (spec.error) return missingBinary('agy', spec.error);
-  const res = await runProcess({ file: spec.file, args: spec.args, cwd, timeoutMs: timeoutSec * 1000, tool: 'agy', commandPreview: spec.commandPreview, signal });
+  const res = await runWithProgress('agy', onProgress, () =>
+    runProcess({ file: spec.file, args: spec.args, cwd, timeoutMs: timeoutSec * 1000, tool: 'agy', commandPreview: spec.commandPreview, signal }));
   let text = formatResult(res, 'agy');
   if (!res.ok) {
     const info = classifyAgyError(res);
@@ -158,11 +181,47 @@ async function runAgy(prompt, { cwd, timeoutSec, skipPermissions, signal }) {
   return { text, isError: !res.ok };
 }
 
-async function runDsh(prompt, { cwd, timeoutSec, sessionId, signal }) {
-  const spec = buildInvocation('dsh', { prompt, sessionId });
+export function classifyDshError(result) {
+  if (!result || result.ok) return null;
+  if (result.cancelled) {
+    return { category: 'cancelled', exitCode: result.exitCode ?? null, durationMs: result.durationMs ?? 0, summary: 'Process was cancelled by client.' };
+  }
+  if (result.timedOut) {
+    return { category: 'timeout', exitCode: result.exitCode ?? null, durationMs: result.durationMs ?? 0, summary: 'Process timed out before completion.' };
+  }
+  const stderr = String(result.stderr || '');
+  const stdout = String(result.stdout || '');
+  const combined = `${stderr}\n${stdout}\n${result.spawnError || ''}`;
+  let category = 'execution_error';
+  if (/MISSING_CREDENTIAL|no API key|DEEPSEEK_API_KEY/i.test(combined)) {
+    category = 'missing_credential';
+  } else if (/\b429\b|RESOURCE_EXHAUSTED|quota|rate[\s_-]?limit|insufficient[\s_-]?(?:balance|credits)/i.test(combined)) {
+    category = 'quota_exhausted';
+  } else if (/\b401\b|\b403\b|unauthenticated|unauthorized|invalid[\s_-]?api[\s_-]?key|auth(?:entication|orization)?\s*(?:failed|error|required|expired)/i.test(combined)) {
+    category = 'auth_error';
+  } else if (/unknown.*session|session.*not found|cannot find session/i.test(combined)) {
+    category = 'session_not_found';
+  } else if (/managed exclusively by the Electron application/i.test(combined)) {
+    category = 'profile_unsupported';
+  }
+  const summarySource = (stderr.trim() || stdout.trim() || String(result.spawnError || '').trim());
+  const firstLine = summarySource.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || `exit_code=${result.exitCode ?? 'null'}`;
+  return { category, exitCode: result.exitCode ?? null, durationMs: result.durationMs ?? 0, summary: firstLine.slice(0, 300) };
+}
+
+async function runDsh(prompt, { cwd, timeoutSec, sessionId, jsonEvents, signal, onProgress }) {
+  const spec = buildInvocation('dsh', { prompt, sessionId, jsonEvents });
   if (spec.error) return missingBinary('dsh', spec.error);
-  const res = await runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, stdin: spec.stdin, timeoutMs: timeoutSec * 1000, tool: 'dsh', commandPreview: spec.commandPreview, signal });
-  return { text: formatResult(res, spec.label), isError: !res.ok };
+  const res = await runWithProgress('dsh', onProgress, () =>
+    runProcess({ file: spec.file, args: spec.args, cwd, env: spec.env, stdin: spec.stdin, timeoutMs: timeoutSec * 1000, tool: 'dsh', commandPreview: spec.commandPreview, signal }));
+  let text = formatResult(res, spec.label);
+  if (!res.ok) {
+    const info = classifyDshError(res);
+    if (info) {
+      text += `\n--- dsh error ---\nerror_category: ${info.category}\nexit_code: ${info.exitCode ?? 'null'}\nduration_ms: ${info.durationMs}\nsummary: ${info.summary}`;
+    }
+  }
+  return { text, isError: !res.ok };
 }
 
 // The configured mode is the unified authorization: workspace browsing inside a root needs
@@ -177,7 +236,7 @@ const WORKSPACE_ANNOTATIONS = {
 const WORKSPACE_SKIP_DIRS = new Set(['.git', 'node_modules']);
 const SENSITIVE_BASENAME = /^(\.env(\..*)?|oauth-store\.json|oauth-token\.json|oauth-credentials\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*\.(pem|key|pfx|p12|keystore)|credentials.*\.json|.*secret.*)$/i;
 
-function workspaceRoots() {
+export function workspaceRoots() {
   return WORKSPACE_ROOTS.map((entry, index) => {
     let real = entry.path;
     let exists = false;
@@ -203,7 +262,7 @@ function assertModeAllows(cwd, required, toolName) {
   }
 }
 
-function selectWorkspace(selector, inputPath) {
+export function selectWorkspace(selector, inputPath) {
   const roots = workspaceRoots();
   if (roots.length === 0) {
     throw new Error('no workspace roots configured; ask the user to approve workspace_add with an existing folder path, or add one on the settings page');
@@ -228,7 +287,7 @@ function selectWorkspace(selector, inputPath) {
 
 // Resolve a user-supplied path and prove the real target stays inside the workspace root,
 // which also blocks symlink/junction escapes.
-function resolveWorkspacePath(root, inputPath) {
+export function resolveWorkspacePath(root, inputPath) {
   if (!root.exists) throw new Error(`workspace root does not exist or is not a directory: ${root.path}`);
   const candidate = path.resolve(root.real, inputPath && inputPath.trim() ? inputPath.trim() : '.');
   let real;
@@ -246,12 +305,12 @@ const WORKSPACE_MUTATE_ANNOTATIONS = {
   openWorldHint: false,
 };
 
-function isInsideRoot(rootReal, targetReal) {
+export function isInsideRoot(rootReal, targetReal) {
   const rel = path.relative(rootReal, targetReal);
   return rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
 }
 
-function isSensitiveRel(rel) {
+export function isSensitiveRel(rel) {
   const parts = rel.split(/[\\/]/);
   const normalized = parts.join('/').toLowerCase();
   return parts.some((part) => part.toLowerCase() === '.git')
@@ -259,7 +318,7 @@ function isSensitiveRel(rel) {
     || SENSITIVE_BASENAME.test(parts[parts.length - 1] || '');
 }
 
-function assertNotSensitive(rel, action = 'read') {
+export function assertNotSensitive(rel, action = 'read') {
   if (isSensitiveRel(rel)) {
     throw new Error(`refusing to ${action} sensitive file: ${rel}`);
   }
@@ -359,11 +418,15 @@ function clampInt(value, fallback, min, max) {
 
 function workspaceRootsTool() {
   const roots = workspaceRoots();
+  const structuredContent = {
+    count: roots.length,
+    roots: roots.map((r) => ({ index: r.index, name: r.name, path: r.path, mode: r.mode, exists: r.exists })),
+  };
   if (roots.length === 0) {
-    return { text: 'No workspace roots configured. Ask the user to approve workspace_add with an existing folder path, or add one on the settings page.', isError: false };
+    return { text: 'No workspace roots configured. Ask the user to approve workspace_add with an existing folder path, or add one on the settings page.', isError: false, structuredContent };
   }
   const lines = roots.map((r) => `[${r.index}] ${r.name}  ${r.path}  mode=${r.mode}${r.exists ? '' : '  (MISSING)'}`);
-  return { text: ['Configured workspace roots (use the name or index as "workspace"):', ...lines].join('\n'), isError: false };
+  return { text: ['Configured workspace roots (use the name or index as "workspace"):', ...lines].join('\n'), isError: false, structuredContent };
 }
 
 function workspaceList(args) {
@@ -375,6 +438,7 @@ function workspaceList(args) {
   const maxDepth = recursive ? clampInt(args.max_depth, 3, 1, 5) : 1;
   const maxEntries = clampInt(args.max_entries, 200, 1, 1000);
   const lines = [];
+  const items = [];
   let truncated = false;
   const walk = (dir, dirRel, depth) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -385,9 +449,12 @@ function workspaceList(args) {
       let stat = null;
       try { stat = fs.lstatSync(path.join(dir, entry.name)); } catch { /* dangling link */ }
       const kind = entry.isSymbolicLink() ? 'l' : entry.isDirectory() ? 'd' : 'f';
+      const sizeBytes = kind === 'f' && stat ? stat.size : 0;
+      const mtimeStr = stat ? stat.mtime.toISOString().slice(0, 10) : '';
       const size = kind === 'f' && stat ? ` ${stat.size}` : '';
-      const mtime = stat ? ` ${stat.mtime.toISOString().slice(0, 10)}` : '';
+      const mtime = mtimeStr ? ` ${mtimeStr}` : '';
       lines.push(`${kind} ${entryRel}${kind === 'd' ? path.sep : ''}${size}${mtime}`);
+      items.push({ path: entryRel.split(path.sep).join('/'), kind, size: sizeBytes, mtime: mtimeStr });
       if (recursive && depth < maxDepth && entry.isDirectory() && !entry.isSymbolicLink()
           && !WORKSPACE_SKIP_DIRS.has(entry.name.toLowerCase())) {
         walk(path.join(dir, entry.name), entryRel, depth + 1);
@@ -397,7 +464,11 @@ function workspaceList(args) {
   };
   walk(real, rel, 1);
   const header = `workspace: ${root.name} (${root.path}, mode=${root.mode})\npath: ${rel}${recursive ? ` (recursive, depth ${maxDepth}, .git/node_modules skipped)` : ''}`;
-  return { text: [header, ...lines, ...(truncated ? [`... truncated at ${maxEntries} entries; narrow the path or raise max_entries`] : [])].join('\n'), isError: false };
+  return {
+    text: [header, ...lines, ...(truncated ? [`... truncated at ${maxEntries} entries; narrow the path or raise max_entries`] : [])].join('\n'),
+    isError: false,
+    structuredContent: { workspace: root.name, path: rel, recursive, truncated, count: items.length, entries: items },
+  };
 }
 
 function workspaceRead(args) {
@@ -435,7 +506,7 @@ function workspaceRead(args) {
   return { text: `${header}\n${body}${note}`, isError: false };
 }
 
-function workspaceSearch(args) {
+function workspaceSearch(args, onProgress) {
   const query = requireString(args, 'query');
   const inputPath = optionalString(args, 'path');
   const root = selectWorkspace(optionalString(args, 'workspace'), inputPath);
@@ -457,6 +528,7 @@ function workspaceSearch(args) {
   }
 
   const hits = [];
+  const matchItems = [];
   let scannedFiles = 0;
   let skippedFiles = 0;
   let totalChars = 0;
@@ -492,6 +564,9 @@ function workspaceSearch(args) {
       try { buffer = fs.readFileSync(realFile); } catch { continue; }
       if (buffer.subarray(0, 8192).includes(0)) { skippedFiles += 1; continue; }
       scannedFiles += 1;
+      if (typeof onProgress === 'function' && scannedFiles % 25 === 0) {
+        onProgress(scannedFiles, 0, `Scanned ${scannedFiles} files (${hits.length} matches)...`);
+      }
       const lines = buffer.toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
       for (let i = 0; i < lines.length; i += 1) {
         if (matcher.test(lines[i])) {
@@ -502,6 +577,7 @@ function workspaceSearch(args) {
             return;
           }
           hits.push(formatted);
+          matchItems.push({ path: posixRel, line: i + 1, snippet });
           totalChars += formatted.length + 1;
         }
       }
@@ -512,7 +588,16 @@ function workspaceSearch(args) {
   const header = `workspace: ${root.name} (${root.path}, mode=${root.mode})\nsearch: ${isRegex ? 'regex' : 'text'} "${query}" in ${rel} (scanned=${scannedFiles}, skipped=${skippedFiles}, matches=${hits.length})`;
   const out = [header, ...(hits.length ? hits : ['(no matches)'])];
   if (truncated) out.push(`... truncated at max_results=${maxResults} / max_chars=${maxChars}; narrow path or query`);
-  return { text: out.join('\n'), isError: false };
+  if (typeof onProgress === 'function') onProgress(scannedFiles, scannedFiles, `Search complete: ${hits.length} matches across ${scannedFiles} files.`);
+  return {
+    text: out.join('\n'),
+    isError: false,
+    structuredContent: {
+      workspace: root.name, query, is_regex: isRegex,
+      scanned_files: scannedFiles, skipped_files: skippedFiles,
+      match_count: matchItems.length, truncated, matches: matchItems,
+    },
+  };
 }
 
 function workspaceGlob(args) {
@@ -558,7 +643,11 @@ function workspaceGlob(args) {
   const header = `workspace: ${root.name} (${root.path}, mode=${root.mode})\nglob: "${pattern}" in ${rel} (matches=${matches.length}, .git/node_modules and sensitive files skipped)`;
   const out = [header, ...(matches.length ? matches : ['(no matches)'])];
   if (truncated) out.push(`... truncated at max_entries=${maxEntries}; narrow pattern or path`);
-  return { text: out.join('\n'), isError: false };
+  return {
+    text: out.join('\n'),
+    isError: false,
+    structuredContent: { workspace: root.name, pattern, truncated, count: matches.length, matches },
+  };
 }
 
 function workspaceWrite(args) {
@@ -680,8 +769,9 @@ function formatJobSummary(job) {
     `stderr_chars: ${job.stderrChars}${job.stderrTruncated ? ' (truncated)' : ''}`,
   ];
   if (job.spawnError) lines.push(`spawn_error: ${job.spawnError}`);
-  if (job.kind === 'agy' && job.state !== 'running' && job.state !== 'completed') {
-    const info = classifyAgyError({
+  if ((job.kind === 'agy' || job.kind === 'dsh') && job.state !== 'running' && job.state !== 'completed') {
+    const classifier = job.kind === 'agy' ? classifyAgyError : classifyDshError;
+    const info = classifier({
       ok: false, cancelled: job.cancelled, timedOut: job.timedOut, exitCode: job.exitCode,
       durationMs: job.durationMs, stderr: job.stderr, stdout: job.stdout, spawnError: job.spawnError,
     });
@@ -705,6 +795,7 @@ function jobStartTool(args) {
   const spec = buildInvocation(kind, {
     command, prompt, distro: optionalString(args, 'distro'),
     skipPermissions: args.skip_permissions === true, sessionId: optionalString(args, 'session_id'),
+    jsonEvents: args.json_events === true,
   });
   if (spec.error) return { text: `[job_start] ERROR: ${spec.error}`, isError: true };
   const timeoutSec = clampTimeout(args.timeout_sec, 300, isAgent ? 1800 : MAX_TIMEOUT_SEC);
@@ -715,29 +806,75 @@ function jobStartTool(args) {
   return { text: `[job_start] started\n${formatJobSummary(job)}`, isError: job.state === 'spawn_error' };
 }
 
-function jobStatusTool(args) {
-  const jobId = optionalString(args, 'job_id');
-  if (!jobId || jobId.trim() === '') {
-    const all = listJobs();
-    if (all.length === 0) return { text: 'No background jobs recorded.', isError: false };
-    const lines = all.map((j) => `${j.id}  kind=${j.kind}  state=${j.state}  exit_code=${j.exitCode ?? 'null'}  duration_ms=${j.durationMs}  cwd=${j.cwd}  stdout=${j.stdoutChars}  stderr=${j.stderrChars}`);
-    return { text: [`Background jobs (${all.length}):`, ...lines].join('\n'), isError: false };
+function serializeJobForStructured(j) {
+  let errorCategory = '';
+  if ((j.kind === 'agy' || j.kind === 'dsh') && j.state !== 'running' && j.state !== 'completed') {
+    const classifier = j.kind === 'agy' ? classifyAgyError : classifyDshError;
+    const info = classifier({
+      ok: false, cancelled: j.cancelled, timedOut: j.timedOut, exitCode: j.exitCode,
+      durationMs: j.durationMs, stderr: j.stderr, stdout: j.stdout, spawnError: j.spawnError,
+    });
+    if (info) errorCategory = info.category;
   }
-  const job = getJobStatus(jobId.trim());
+  return {
+    id: j.id, kind: j.kind, state: j.state,
+    exit_code: j.exitCode ?? -1,
+    has_exit_code: j.exitCode !== null && j.exitCode !== undefined,
+    duration_ms: j.durationMs, cwd: j.cwd,
+    stdout_chars: j.stdoutChars, stderr_chars: j.stderrChars,
+    error_category: errorCategory,
+  };
+}
+
+async function jobStatusTool(args, onProgress) {
+  const jobId = optionalString(args, 'job_id');
+  if (!jobId || jobId.trim() === '') return jobListTool({});
+  const waitSec = clampInt(args.wait_sec, 0, 0, 60);
+  const job = waitSec > 0
+    ? await runWithProgress(`wait job ${jobId.trim()}`, onProgress, () => waitForJob(jobId.trim(), waitSec))
+    : getJobStatus(jobId.trim());
   if (!job) throw new Error(`unknown job_id: ${jobId}`);
-  return { text: formatJobSummary(job), isError: false };
+  return {
+    text: formatJobSummary(job), isError: false,
+    structuredContent: { count: 1, state_filter: 'single', jobs: [serializeJobForStructured(job)] },
+  };
+}
+
+function jobListTool(args) {
+  const state = optionalString(args, 'state') || 'all';
+  const validStates = ['all', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'spawn_error'];
+  if (!validStates.includes(state)) throw new Error(`"state" must be one of: ${validStates.join(', ')}`);
+  const all = listJobs({ state });
+  const structuredContent = { count: all.length, state_filter: state, jobs: all.map(serializeJobForStructured) };
+  if (all.length === 0) return { text: state === 'all' ? 'No background jobs recorded.' : `No background jobs with state="${state}".`, isError: false, structuredContent };
+  const lines = all.map((j) => `${j.id}  kind=${j.kind}  state=${j.state}  exit_code=${j.exitCode ?? 'null'}  duration_ms=${j.durationMs}  cwd=${j.cwd}  stdout=${j.stdoutChars}  stderr=${j.stderrChars}`);
+  return { text: [`Background jobs (${all.length}${state === 'all' ? '' : `, state=${state}`}):`, ...lines].join('\n'), isError: false, structuredContent };
+}
+
+function jobCleanupTool(args) {
+  const jobId = optionalString(args, 'job_id');
+  const olderThanSec = args.older_than_sec === undefined ? undefined : clampInt(args.older_than_sec, 0, 0, 86400 * 30);
+  const res = cleanupJobs({ jobId: jobId ? jobId.trim() : undefined, olderThanSec });
+  if (res.notFound) throw new Error(`unknown job_id: ${jobId}`);
+  if (res.running) throw new Error(`job "${jobId}" is still running; call job_kill first`);
+  return {
+    text: `[job_cleanup] removed=${res.removed.length} remaining=${res.remaining}${res.removed.length ? ` ids=${res.removed.join(',')}` : ''}`,
+    isError: false,
+    structuredContent: { removed_count: res.removed.length, remaining: res.remaining, removed_ids: res.removed },
+  };
 }
 
 function jobOutputTool(args) {
   const jobId = requireString(args, 'job_id').trim();
   const stream = optionalString(args, 'stream') || 'both';
   if (!['both', 'stdout', 'stderr'].includes(stream)) throw new Error('"stream" must be one of: both, stdout, stderr');
+  const tail = args.tail === true;
   const offset = clampInt(args.offset, 0, 0, 10_000_000);
   const maxChars = clampInt(args.max_chars, 60000, 1000, 120000);
-  const out = getJobOutput(jobId, { stream, offset, maxChars });
+  const out = getJobOutput(jobId, { stream, offset, maxChars, tail });
   if (!out) throw new Error(`unknown job_id: ${jobId}`);
   const lines = [
-    `job_id: ${out.id}  kind=${out.kind}  state=${out.state}  stream=${out.stream}  offset=${out.offset}`,
+    `job_id: ${out.id}  kind=${out.kind}  state=${out.state}  stream=${out.stream}${tail ? '  tail=true' : `  offset=${out.offset}`}`,
     `stdout_total: ${out.stdoutTotal}${out.stdoutTruncated ? ' (truncated)' : ''}  stderr_total: ${out.stderrTotal}${out.stderrTruncated ? ' (truncated)' : ''}`,
   ];
   if (stream === 'stdout') {
@@ -918,7 +1055,7 @@ function workspaceRemove(args) {
   return describeSettings(`Workspace removed from the configuration: ${target.path}. The folder itself was not deleted.`);
 }
 
-function envInfo() {
+export function envInfo() {
   const lines = [
     `server: gemini-computer-mcp (stdio + Streamable HTTP)`,
     `os: ${os.type()} ${os.release()} (${process.platform}/${process.arch})`,
@@ -941,7 +1078,25 @@ function envInfo() {
     `  python: ${BINS.python || 'NOT FOUND'}`,
     `  uv: ${BINS.uv || 'NOT FOUND'}`,
   ];
-  return { text: lines.join('\n'), isError: false };
+  return {
+    text: lines.join('\n'),
+    isError: false,
+    structuredContent: {
+      server: 'gemini-computer-mcp',
+      os: `${os.type()} ${os.release()}`,
+      platform: process.platform,
+      arch: process.arch,
+      node: process.version,
+      default_cwd: DEFAULT_CWD,
+      mode: MCP_MODE,
+      max_timeout_sec: MAX_TIMEOUT_SEC,
+      workspace_roots_count: WORKSPACE_ROOTS.length,
+      executables: {
+        pwsh: Boolean(BINS.pwsh), git_bash: Boolean(BINS.gitBash), wsl: Boolean(BINS.wsl),
+        agy: Boolean(BINS.agy), dsh: Boolean(DSH.exe && DSH.cli), python: Boolean(BINS.python), uv: Boolean(BINS.uv),
+      },
+    },
+  };
 }
 
 function shellTools(executor) {
@@ -961,7 +1116,7 @@ function shellTools(executor) {
         const command = requireString(args, 'command');
         const cwd = resolveCwd(optionalString(args, 'cwd'));
         assertModeAllows(cwd, 'edit', 'shell tools');
-        return executor('pwsh', command, { cwd, timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal });
+        return executor('pwsh', command, { cwd, timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal, onProgress: context?.onProgress });
       },
     },
     {
@@ -979,7 +1134,7 @@ function shellTools(executor) {
         const command = requireString(args, 'command');
         const cwd = resolveCwd(optionalString(args, 'cwd'));
         assertModeAllows(cwd, 'edit', 'shell tools');
-        return executor('gitbash', command, { cwd, timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal });
+        return executor('gitbash', command, { cwd, timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal, onProgress: context?.onProgress });
       },
     },
     {
@@ -1002,7 +1157,7 @@ function shellTools(executor) {
         const cwd = resolveCwd(optionalString(args, 'cwd'));
         assertModeAllows(cwd, 'edit', 'shell tools');
         return executor('wsl', command, {
-          cwd, distro: optionalString(args, 'distro'), timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal,
+          cwd, distro: optionalString(args, 'distro'), timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal, onProgress: context?.onProgress,
         });
       },
     },
@@ -1029,12 +1184,39 @@ function shellTools(executor) {
         assertModeAllows(cwd, 'edit', 'shell tools');
         if (!['pwsh', 'gitbash', 'wsl'].includes(shell)) throw new Error('"shell" must be one of pwsh, gitbash, wsl');
         return executor(shell, command, {
-          cwd, distro: optionalString(args, 'distro'), timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal,
+          cwd, distro: optionalString(args, 'distro'), timeoutSec: clampTimeout(args.timeout_sec, 60), signal: context?.signal, onProgress: context?.onProgress,
         });
       },
     },
   ];
 }
+
+const JOB_ITEM_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    id: { type: 'string' },
+    kind: { type: 'string' },
+    state: { type: 'string' },
+    exit_code: { type: 'integer' },
+    has_exit_code: { type: 'boolean' },
+    duration_ms: { type: 'integer' },
+    cwd: { type: 'string' },
+    stdout_chars: { type: 'integer' },
+    stderr_chars: { type: 'integer' },
+    error_category: { type: 'string' },
+  },
+  required: ['id', 'kind', 'state', 'exit_code', 'has_exit_code', 'duration_ms', 'cwd', 'stdout_chars', 'stderr_chars', 'error_category'],
+};
+
+const JOBS_OUTPUT_SCHEMA = {
+  type: 'object',
+  properties: {
+    count: { type: 'integer' },
+    state_filter: { type: 'string' },
+    jobs: { type: 'array', items: JOB_ITEM_OUTPUT_SCHEMA },
+  },
+  required: ['count', 'state_filter', 'jobs'],
+};
 
 const ALL_TOOLS = [
   ...shellTools(async (shell, command, opts) => {
@@ -1068,6 +1250,7 @@ const ALL_TOOLS = [
         timeoutSec: clampTimeout(args.timeout_sec, 300, 1800),
         skipPermissions: args.skip_permissions === true,
         signal: context?.signal,
+        onProgress: context?.onProgress,
       });
     },
   },
@@ -1082,6 +1265,7 @@ const ALL_TOOLS = [
         prompt: { type: 'string', description: 'Task text for dsh headless.' },
         cwd: COMMON_PROPS.cwd,
         session_id: { type: 'string', description: 'Optional existing dsh session id to resume.' },
+        json_events: { type: 'boolean', description: 'Emit newline-delimited JSON run events (--json) instead of only the final message (default false).' },
         timeout_sec: { type: 'integer', description: 'Optional timeout in seconds (1-1800, default 300).' },
       },
       required: ['prompt'],
@@ -1095,7 +1279,9 @@ const ALL_TOOLS = [
         cwd,
         timeoutSec: clampTimeout(args.timeout_sec, 300, 1800),
         sessionId: optionalString(args, 'session_id'),
+        jsonEvents: args.json_events === true,
         signal: context?.signal,
+        onProgress: context?.onProgress,
       });
     },
   },
@@ -1105,6 +1291,27 @@ const ALL_TOOLS = [
     description:
       'List the code/workspace folders configured on this machine and their modes. Call this first when the user refers to a project folder, then use workspace_list/workspace_read with the workspace name. To add a folder or change a mode, use workspace_add/workspace_set_mode (user approval required).',
     inputSchema: { type: 'object', properties: {} },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        count: { type: 'integer' },
+        roots: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              index: { type: 'integer' },
+              name: { type: 'string' },
+              path: { type: 'string' },
+              mode: { type: 'string' },
+              exists: { type: 'boolean' },
+            },
+            required: ['index', 'name', 'path', 'mode', 'exists'],
+          },
+        },
+      },
+      required: ['count', 'roots'],
+    },
     annotations: WORKSPACE_ANNOTATIONS,
     async run() { return workspaceRootsTool(); },
   },
@@ -1122,6 +1329,30 @@ const ALL_TOOLS = [
         max_depth: { type: 'integer', description: 'Recursive depth 1-5 (default 3).' },
         max_entries: { type: 'integer', description: 'Maximum entries returned, 1-1000 (default 200).' },
       },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        path: { type: 'string' },
+        recursive: { type: 'boolean' },
+        truncated: { type: 'boolean' },
+        count: { type: 'integer' },
+        entries: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              kind: { type: 'string' },
+              size: { type: 'integer' },
+              mtime: { type: 'string' },
+            },
+            required: ['path', 'kind', 'size', 'mtime'],
+          },
+        },
+      },
+      required: ['workspace', 'path', 'recursive', 'truncated', 'count', 'entries'],
     },
     annotations: WORKSPACE_ANNOTATIONS,
     async run(args) { return workspaceList(args); },
@@ -1165,8 +1396,33 @@ const ALL_TOOLS = [
       },
       required: ['query'],
     },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        query: { type: 'string' },
+        is_regex: { type: 'boolean' },
+        scanned_files: { type: 'integer' },
+        skipped_files: { type: 'integer' },
+        match_count: { type: 'integer' },
+        truncated: { type: 'boolean' },
+        matches: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              line: { type: 'integer' },
+              snippet: { type: 'string' },
+            },
+            required: ['path', 'line', 'snippet'],
+          },
+        },
+      },
+      required: ['workspace', 'query', 'is_regex', 'scanned_files', 'skipped_files', 'match_count', 'truncated', 'matches'],
+    },
     annotations: WORKSPACE_ANNOTATIONS,
-    async run(args) { return workspaceSearch(args); },
+    async run(args, context) { return workspaceSearch(args, context?.onProgress); },
   },
   {
     name: 'workspace_glob',
@@ -1182,6 +1438,17 @@ const ALL_TOOLS = [
         max_entries: { type: 'integer', description: 'Maximum matching file paths returned, 1-1000 (default 200).' },
       },
       required: ['pattern'],
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string' },
+        pattern: { type: 'string' },
+        truncated: { type: 'boolean' },
+        count: { type: 'integer' },
+        matches: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['workspace', 'pattern', 'truncated', 'count', 'matches'],
     },
     annotations: WORKSPACE_ANNOTATIONS,
     async run(args) { return workspaceGlob(args); },
@@ -1241,6 +1508,7 @@ const ALL_TOOLS = [
         distro: { type: 'string', description: 'Optional WSL distro name (only for kind=wsl).' },
         skip_permissions: { type: 'boolean', description: 'Optional --dangerously-skip-permissions flag (only for kind=agy).' },
         session_id: { type: 'string', description: 'Optional existing session id (only for kind=dsh).' },
+        json_events: { type: 'boolean', description: 'Optional --json event stream (only for kind=dsh).' },
       },
       required: ['kind'],
     },
@@ -1248,36 +1516,78 @@ const ALL_TOOLS = [
     async run(args) { return jobStartTool(args); },
   },
   {
+    name: 'job_list',
+    title: 'List tracked background jobs',
+    description:
+      'List all tracked background jobs with optional state filter (all, running, completed, failed, timed_out, cancelled, spawn_error).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        state: { type: 'string', enum: ['all', 'running', 'completed', 'failed', 'timed_out', 'cancelled', 'spawn_error'], description: 'Optional state filter (default "all").' },
+      },
+    },
+    outputSchema: JOBS_OUTPUT_SCHEMA,
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async run(args) { return jobListTool(args); },
+  },
+  {
     name: 'job_status',
     title: 'Check status of background jobs',
     description:
-      'Return status and metadata for a specific background job_id, or list all tracked background jobs when job_id is omitted. Includes error_category for failed agy jobs.',
+      'Return status and metadata for a specific background job_id (optionally waiting up to wait_sec seconds for completion), or list all tracked background jobs when job_id is omitted. Includes error_category for failed agy/dsh jobs.',
     inputSchema: {
       type: 'object',
       properties: {
         job_id: { type: 'string', description: 'Optional job id returned by job_start. Omit to list all jobs.' },
+        wait_sec: { type: 'integer', description: 'Optional seconds to wait for completion (0-60, default 0).' },
       },
     },
+    outputSchema: JOBS_OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    async run(args) { return jobStatusTool(args); },
+    async run(args, context) { return jobStatusTool(args, context?.onProgress); },
   },
   {
     name: 'job_output',
     title: 'Read output from a background job',
     description:
-      'Read captured UTF-8 stdout and/or stderr from a background job by job_id, with optional offset and max_chars for incremental polling.',
+      'Read captured UTF-8 stdout and/or stderr from a background job by job_id, with optional offset, tail=true (last max_chars), and max_chars for incremental polling.',
     inputSchema: {
       type: 'object',
       properties: {
         job_id: { type: 'string', description: 'Job id returned by job_start.' },
         stream: { type: 'string', enum: ['both', 'stdout', 'stderr'], description: 'Which stream to read (default "both").' },
-        offset: { type: 'integer', description: 'Character offset to start reading from (default 0).' },
+        offset: { type: 'integer', description: 'Character offset to start reading from (default 0; ignored when tail=true).' },
+        tail: { type: 'boolean', description: 'Read the last max_chars characters instead of starting from offset (default false).' },
         max_chars: { type: 'integer', description: 'Maximum characters to return, 1000-120000 (default 60000).' },
       },
       required: ['job_id'],
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async run(args) { return jobOutputTool(args); },
+  },
+  {
+    name: 'job_cleanup',
+    title: 'Remove finished background jobs',
+    description:
+      'Delete finished background jobs from memory (by job_id, older_than_sec, or all finished jobs). Running jobs are never removed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: { type: 'string', description: 'Optional specific finished job id to remove.' },
+        older_than_sec: { type: 'integer', description: 'Optional minimum age in seconds for finished jobs (default 0 = all finished).' },
+      },
+    },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        removed_count: { type: 'integer' },
+        remaining: { type: 'integer' },
+        removed_ids: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['removed_count', 'remaining', 'removed_ids'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    async run(args) { return jobCleanupTool(args); },
   },
   {
     name: 'job_kill',
@@ -1349,6 +1659,34 @@ const ALL_TOOLS = [
     title: 'Inspect MCP environment',
     description: 'Return basic facts about this MCP server environment: OS, default cwd, allowed roots, and which local executables (pwsh, Git Bash, WSL, agy, dsh, python, uv) were found. Read-only.',
     inputSchema: { type: 'object', properties: {} },
+    outputSchema: {
+      type: 'object',
+      properties: {
+        server: { type: 'string' },
+        os: { type: 'string' },
+        platform: { type: 'string' },
+        arch: { type: 'string' },
+        node: { type: 'string' },
+        default_cwd: { type: 'string' },
+        mode: { type: 'string' },
+        max_timeout_sec: { type: 'integer' },
+        workspace_roots_count: { type: 'integer' },
+        executables: {
+          type: 'object',
+          properties: {
+            pwsh: { type: 'boolean' },
+            git_bash: { type: 'boolean' },
+            wsl: { type: 'boolean' },
+            agy: { type: 'boolean' },
+            dsh: { type: 'boolean' },
+            python: { type: 'boolean' },
+            uv: { type: 'boolean' },
+          },
+          required: ['pwsh', 'git_bash', 'wsl', 'agy', 'dsh', 'python', 'uv'],
+        },
+      },
+      required: ['server', 'os', 'platform', 'arch', 'node', 'default_cwd', 'mode', 'max_timeout_sec', 'workspace_roots_count', 'executables'],
+    },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     async run() {
       return envInfo();
@@ -1366,7 +1704,7 @@ export function listTools() {
     if ([
       'pwsh', 'git_bash', 'wsl', 'run_command',
       'workspace_write', 'workspace_patch',
-      'job_start', 'job_status', 'job_output', 'job_kill',
+      'job_start', 'job_list', 'job_status', 'job_output', 'job_kill', 'job_cleanup',
     ].includes(tool.name)) return maxModeRank >= MODE_RANK.edit;
     if (['agy', 'dsh'].includes(tool.name)) return maxModeRank >= MODE_RANK['allow-all'];
     return true;

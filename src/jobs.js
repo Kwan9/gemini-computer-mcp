@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
-import { MAX_OUTPUT_CHARS, BASE_CHILD_ENV } from './config.js';
-import { killTree, audit } from './runner.js';
+import { MAX_OUTPUT_CHARS } from './config.js';
+import { killTree, audit, buildChildEnv, createCappedBuffer } from './runner.js';
 
 export const MAX_JOBS = 50;
 export const JOB_TTL_MS = 60 * 60 * 1000;
@@ -11,13 +11,11 @@ const jobs = new Map();
 
 function pruneJobs() {
   const now = Date.now();
-  // Remove expired finished jobs first.
   for (const [id, job] of jobs) {
     if (job.state !== 'running' && job.finishedAt && (now - job.finishedAt) > JOB_TTL_MS) {
       jobs.delete(id);
     }
   }
-  // Evict oldest finished jobs while over MAX_JOBS.
   if (jobs.size > MAX_JOBS) {
     const finished = [...jobs.values()]
       .filter((j) => j.state !== 'running')
@@ -31,6 +29,8 @@ function pruneJobs() {
 
 function snapshot(job) {
   const end = job.finishedAt || Date.now();
+  const stdout = job.stdoutBuf.toString();
+  const stderr = job.stderrBuf.toString();
   return {
     id: job.id,
     kind: job.kind,
@@ -46,20 +46,17 @@ function snapshot(job) {
     startedAt: new Date(job.startedAt).toISOString(),
     finishedAt: job.finishedAt ? new Date(job.finishedAt).toISOString() : null,
     durationMs: end - job.startedAt,
-    stdoutChars: job.stdoutTotal,
-    stderrChars: job.stderrTotal,
-    stdoutRetained: job.stdout.length,
-    stderrRetained: job.stderr.length,
-    stdoutTruncated: job.stdoutTotal > job.stdout.length,
-    stderrTruncated: job.stderrTotal > job.stderr.length,
-    stdout: job.stdout,
-    stderr: job.stderr,
+    stdoutChars: job.stdoutBuf.total,
+    stderrChars: job.stderrBuf.total,
+    stdoutRetained: stdout.length,
+    stderrRetained: stderr.length,
+    stdoutTruncated: job.stdoutBuf.truncated,
+    stderrTruncated: job.stderrBuf.truncated,
+    stdout,
+    stderr,
   };
 }
 
-/**
- * Start a background process and return its initial job snapshot immediately.
- */
 export function startJob({
   kind, requiredMode = 'edit', file, args = [], cwd, env = {}, stdin,
   timeoutMs = 300000, commandPreview = '',
@@ -70,27 +67,12 @@ export function startJob({
   const preview = String(commandPreview).slice(0, 300);
 
   const job = {
-    id,
-    kind,
-    requiredMode,
-    cwd,
-    commandPreview: preview,
-    startedAt,
-    finishedAt: null,
-    state: 'running',
-    exitCode: null,
-    signal: null,
-    timedOut: false,
-    cancelled: false,
-    spawnError: null,
-    stdout: '',
-    stderr: '',
-    stdoutTotal: 0,
-    stderrTotal: 0,
-    child: null,
-    timeoutTimer: null,
-    hardStopTimer: null,
-    settled: false,
+    id, kind, requiredMode, cwd, commandPreview: preview,
+    startedAt, finishedAt: null, state: 'running',
+    exitCode: null, signal: null, timedOut: false, cancelled: false, spawnError: null,
+    stdoutBuf: createCappedBuffer(MAX_OUTPUT_CHARS),
+    stderrBuf: createCappedBuffer(MAX_OUTPUT_CHARS),
+    child: null, timeoutTimer: null, hardStopTimer: null, settled: false,
   };
 
   jobs.set(id, job);
@@ -99,7 +81,7 @@ export function startJob({
   try {
     child = spawn(file, args, {
       cwd,
-      env: { ...process.env, ...BASE_CHILD_ENV, ...env },
+      env: buildChildEnv(env),
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -116,28 +98,13 @@ export function startJob({
   const stdoutDecoder = new StringDecoder('utf8');
   const stderrDecoder = new StringDecoder('utf8');
 
-  const appendStdout = (text) => {
-    if (!text) return;
-    job.stdoutTotal += text.length;
-    if (job.stdout.length < MAX_OUTPUT_CHARS) {
-      job.stdout += text.slice(0, MAX_OUTPUT_CHARS - job.stdout.length);
-    }
-  };
-  const appendStderr = (text) => {
-    if (!text) return;
-    job.stderrTotal += text.length;
-    if (job.stderr.length < MAX_OUTPUT_CHARS) {
-      job.stderr += text.slice(0, MAX_OUTPUT_CHARS - job.stderr.length);
-    }
-  };
-
   const finish = () => {
     if (job.settled) return;
     job.settled = true;
     if (job.timeoutTimer) { clearTimeout(job.timeoutTimer); job.timeoutTimer = null; }
     if (job.hardStopTimer) { clearTimeout(job.hardStopTimer); job.hardStopTimer = null; }
-    appendStdout(stdoutDecoder.end());
-    appendStderr(stderrDecoder.end());
+    job.stdoutBuf.append(stdoutDecoder.end());
+    job.stderrBuf.append(stderrDecoder.end());
     job.finishedAt = Date.now();
     if (job.spawnError) job.state = 'spawn_error';
     else if (job.cancelled) job.state = 'cancelled';
@@ -151,7 +118,7 @@ export function startJob({
       commandPreview: preview, cwd, exitCode: job.exitCode, signal: job.signal,
       timedOut: job.timedOut, cancelled: job.cancelled,
       durationMs: job.finishedAt - job.startedAt,
-      stdoutChars: job.stdoutTotal, stderrChars: job.stderrTotal,
+      stdoutChars: job.stdoutBuf.total, stderrChars: job.stderrBuf.total,
     });
   };
 
@@ -163,11 +130,10 @@ export function startJob({
     killTree(child);
     if (!job.hardStopTimer) job.hardStopTimer = setTimeout(finish, 3000);
   }, Math.max(1000, timeoutMs));
-  // Do not hold the Node event loop open for background job timers if server is exiting.
   if (typeof job.timeoutTimer.unref === 'function') job.timeoutTimer.unref();
 
-  child.stdout.on('data', (chunk) => appendStdout(stdoutDecoder.write(chunk)));
-  child.stderr.on('data', (chunk) => appendStderr(stderrDecoder.write(chunk)));
+  child.stdout.on('data', (chunk) => job.stdoutBuf.append(stdoutDecoder.write(chunk)));
+  child.stderr.on('data', (chunk) => job.stderrBuf.append(stderrDecoder.write(chunk)));
   child.on('error', (err) => {
     job.spawnError = String(err && err.message ? err.message : err);
     finish();
@@ -197,51 +163,62 @@ export function getJobStatus(id) {
   return snapshot(job);
 }
 
-export function listJobs() {
-  pruneJobs();
-  return [...jobs.values()]
-    .sort((a, b) => b.startedAt - a.startedAt)
-    .map(snapshot);
+export async function waitForJob(id, waitSec = 0) {
+  const maxMs = Math.min(Math.max(0, Number(waitSec) || 0), 60) * 1000;
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    const job = jobs.get(id);
+    if (!job || job.state !== 'running') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  return getJobStatus(id);
 }
 
-export function getJobOutput(id, { stream = 'both', offset = 0, maxChars = 60000 } = {}) {
+export function listJobs({ state = 'all' } = {}) {
+  pruneJobs();
+  const items = [...jobs.values()].sort((a, b) => b.startedAt - a.startedAt);
+  const filtered = state && state !== 'all' ? items.filter((j) => j.state === state) : items;
+  return filtered.map(snapshot);
+}
+
+export function getJobOutput(id, { stream = 'both', offset = 0, maxChars = 60000, tail = false } = {}) {
   pruneJobs();
   const job = jobs.get(id);
   if (!job) return null;
-  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const stdoutFull = job.stdoutBuf.toString();
+  const stderrFull = job.stderrBuf.toString();
   const limit = Math.min(Math.max(1000, Math.floor(Number(maxChars) || 60000)), 120000);
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+
+  const sliceStream = (full, cap) => {
+    if (tail) {
+      const from = Math.max(0, full.length - cap);
+      return { text: full.slice(from), offset: from, nextOffset: full.length, hasMore: false };
+    }
+    const text = full.slice(start, start + cap);
+    return { text, offset: start, nextOffset: start + text.length, hasMore: start + text.length < full.length };
+  };
+
   const out = {
-    id: job.id,
-    kind: job.kind,
-    state: job.state,
-    stream,
-    offset: start,
-    stdoutTotal: job.stdoutTotal,
-    stderrTotal: job.stderrTotal,
-    stdoutRetained: job.stdout.length,
-    stderrRetained: job.stderr.length,
-    stdoutTruncated: job.stdoutTotal > job.stdout.length,
-    stderrTruncated: job.stderrTotal > job.stderr.length,
+    id: job.id, kind: job.kind, state: job.state, stream, tail: Boolean(tail),
+    offset: tail ? null : start,
+    stdoutTotal: job.stdoutBuf.total, stderrTotal: job.stderrBuf.total,
+    stdoutRetained: stdoutFull.length, stderrRetained: stderrFull.length,
+    stdoutTruncated: job.stdoutBuf.truncated, stderrTruncated: job.stderrBuf.truncated,
   };
   if (stream === 'stdout') {
-    const slice = job.stdout.slice(start, start + limit);
-    out.stdout = slice;
-    out.nextOffset = start + slice.length;
-    out.hasMore = out.nextOffset < job.stdout.length;
+    const s = sliceStream(stdoutFull, limit);
+    out.stdout = s.text; out.offset = s.offset; out.nextOffset = s.nextOffset; out.hasMore = s.hasMore;
   } else if (stream === 'stderr') {
-    const slice = job.stderr.slice(start, start + limit);
-    out.stderr = slice;
-    out.nextOffset = start + slice.length;
-    out.hasMore = out.nextOffset < job.stderr.length;
+    const s = sliceStream(stderrFull, limit);
+    out.stderr = s.text; out.offset = s.offset; out.nextOffset = s.nextOffset; out.hasMore = s.hasMore;
   } else {
     const half = Math.max(500, Math.floor(limit / 2));
-    const so = job.stdout.slice(start, start + half);
-    const se = job.stderr.slice(start, start + half);
-    out.stdout = so;
-    out.stderr = se;
-    out.nextStdoutOffset = start + so.length;
-    out.nextStderrOffset = start + se.length;
-    out.hasMore = out.nextStdoutOffset < job.stdout.length || out.nextStderrOffset < job.stderr.length;
+    const so = sliceStream(stdoutFull, half);
+    const se = sliceStream(stderrFull, half);
+    out.stdout = so.text; out.stderr = se.text;
+    out.nextStdoutOffset = so.nextOffset; out.nextStderrOffset = se.nextOffset;
+    out.hasMore = so.hasMore || se.hasMore;
   }
   return out;
 }
@@ -263,7 +240,35 @@ export function killJob(id) {
   return snapshot(job);
 }
 
-/** Expose job count for tests/diagnostics. */
+/** Remove finished jobs (optionally by jobId or olderThanSec). Running jobs are never removed. */
+export function cleanupJobs({ jobId, olderThanSec } = {}) {
+  pruneJobs();
+  const now = Date.now();
+  const removed = [];
+  if (jobId) {
+    const job = jobs.get(jobId);
+    if (!job) return { removed, remaining: jobs.size, notFound: true };
+    if (job.state === 'running') return { removed, remaining: jobs.size, running: true };
+    jobs.delete(jobId);
+    removed.push(jobId);
+    audit({ tool: 'job_cleanup', event: 'job_removed', jobId });
+    return { removed, remaining: jobs.size };
+  }
+  const minAgeMs = Math.max(0, Number(olderThanSec) || 0) * 1000;
+  for (const [id, job] of jobs) {
+    if (job.state === 'running') continue;
+    const finished = job.finishedAt || job.startedAt;
+    if (now - finished >= minAgeMs) {
+      jobs.delete(id);
+      removed.push(id);
+    }
+  }
+  if (removed.length > 0) {
+    audit({ tool: 'job_cleanup', event: 'jobs_cleaned', count: removed.length });
+  }
+  return { removed, remaining: jobs.size };
+}
+
 export function _clearJobsForTest() {
   for (const job of jobs.values()) {
     if (job.timeoutTimer) clearTimeout(job.timeoutTimer);

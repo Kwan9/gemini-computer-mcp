@@ -221,6 +221,7 @@ function authorizationServerMetadata(req, res) {
     code_challenge_methods_supported: ['S256'],
     scopes_supported: OAUTH_SCOPES,
     authorization_response_iss_parameter_supported: true,
+    logo_uri: `${pub}/icon-128.png`,
   };
   if (OAUTH_DCR_ENABLED) metadata.registration_endpoint = `${pub}/register`;
   res.set('Cache-Control', 'no-store').json(metadata);

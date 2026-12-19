@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Gemini Computer MCP">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <!-- Rounded square tile with high-contrast border visible on both light & dark themes -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#38BDF8" stroke-width="4" stroke-opacity="0.75"/>
+  <!-- Minimalist terminal window frame -->
+  <rect x="20" y="26" width="88" height="76" rx="14" fill="none" stroke="#94A3B8" stroke-width="4" stroke-opacity="0.35"/>
+  <!-- Subtle window top bar dots -->
+  <circle cx="34" cy="40" r="4" fill="#38BDF8"/>
+  <circle cx="47" cy="40" r="4" fill="#94A3B8" fill-opacity="0.55"/>
+  <!-- Bold prompt chevron '>' -->
+  <path d="M36 60 L58 74 L36 88" fill="none" stroke="url(#accent)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Bold cursor bar '_' -->
+  <line x1="68" y1="88" x2="94" y2="88" stroke="#F8FAFC" stroke-width="11" stroke-linecap="round"/>
+</svg>
