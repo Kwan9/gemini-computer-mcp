@@ -27,6 +27,8 @@ export const MCP_PATH = process.env.GCM_MCP_PATH || '/mcp';
 
 // ---- OAuth 2.1 / MCP authorization settings -----------------------------------------------
 export const OAUTH_SCOPES = ['mcp:tools'];
+/** Authorization modes, least to most permissive. */
+export const WORKSPACE_MODES = ['read-only', 'edit', 'allow-all'];
 export const OAUTH_AUTH_CODE_TTL_SEC = 300;
 export const OAUTH_STORE_FILE = process.env.GCM_OAUTH_STORE || path.join(ROOT, 'oauth-store.json');
 
@@ -134,7 +136,7 @@ function normalizeOAuthConfig(raw) {
       const entryPath = typeof entry === 'string' ? entry : entry && typeof entry === 'object' ? entry.path : '';
       const entryMode = entry && typeof entry === 'object' && entry.mode !== undefined ? entry.mode : undefined;
       if (typeof entryPath !== 'string' || entryPath.trim() === '' || entryPath.length > 1024
-          || (entryMode !== undefined && !['read-only', 'edit', 'allow-all'].includes(entryMode))) {
+          || (entryMode !== undefined && !WORKSPACE_MODES.includes(entryMode))) {
         errors.push('workspaceRoots entries must be path strings or {path, mode} objects with mode read-only, edit or allow-all');
         break;
       }
@@ -142,7 +144,7 @@ function normalizeOAuthConfig(raw) {
     }
   }
 
-  if (!['read-only', 'edit', 'allow-all'].includes(cfg.mode)) {
+  if (!WORKSPACE_MODES.includes(cfg.mode)) {
     errors.push('mode must be read-only, edit or allow-all');
   }
 
@@ -224,16 +226,116 @@ export function ensureOAuthConfig({ rotate = false } = {}) {
   return config;
 }
 
+// ---- Live workspace / authorization-mode state --------------------------------------------
+// The global mode and workspace roots can change while the server runs (settings page,
+// workspace_* MCP tools, or an external edit of the config file). MCP_MODE and
+// WORKSPACE_ROOTS are live ESM bindings: importers always see the current values, and
+// the tool list is filtered from them on every request. Environment overrides
+// (GCM_MODE / GCM_WORKSPACE_ROOTS) still win over the config file for their own aspect.
+// Only mode/workspaceRoots are hot-reloaded; credentials and other OAuth fields are not.
+
+const ENV_MODE = process.env.GCM_MODE || undefined;
+if (ENV_MODE !== undefined && !WORKSPACE_MODES.includes(ENV_MODE)) {
+  throw new Error('GCM_MODE must be read-only, edit or allow-all');
+}
+const ENV_WORKSPACE_ROOTS = process.env.GCM_WORKSPACE_ROOTS === undefined
+  ? undefined
+  : process.env.GCM_WORKSPACE_ROOTS.split(path.delimiter).map((entry) => entry.trim()).filter(Boolean).map((entry) => {
+    const sep = entry.lastIndexOf('|');
+    const mode = sep > 0 ? entry.slice(sep + 1).trim() : '';
+    return WORKSPACE_MODES.includes(mode)
+      ? { path: entry.slice(0, sep).trim(), mode }
+      : { path: entry };
+  });
+
+/** Current global authorization mode (live binding; see reloadWorkspaceSettings). */
+export let MCP_MODE = ENV_MODE || OAUTH_CONFIG_DEFAULTS.mode;
+/** Current workspace roots: [{ path, mode (effective), explicitMode (null = inherits global) }]. */
+export let WORKSPACE_ROOTS = [];
+// Config-file values as last loaded, kept separately so a mutation can preserve
+// entries that inherit the global mode instead of freezing their effective mode.
+let configMode = OAUTH_CONFIG_DEFAULTS.mode;
+let configWorkspaceRoots = [];
+
+function applyWorkspaceSettings(config) {
+  configMode = config.mode;
+  configWorkspaceRoots = config.workspaceRoots.map((entry) => (typeof entry === 'string'
+    ? { path: entry, mode: null }
+    : { path: entry.path, mode: entry.mode ?? null }));
+  MCP_MODE = ENV_MODE || configMode;
+  const source = ENV_WORKSPACE_ROOTS ?? configWorkspaceRoots;
+  WORKSPACE_ROOTS = [...new Map(source
+    .map((entry) => ({
+      path: path.resolve(entry.path),
+      mode: entry.mode || MCP_MODE,
+      explicitMode: entry.mode || null,
+    }))
+    .map((entry) => [entry.path.toLowerCase(), entry])).values()];
+}
+
 /**
- * Persist workspace folders and the global mode from the settings page,
- * preserving every other config field. The running server keeps its loaded
- * values; a restart applies the saved settings.
+ * Snapshot of the live workspace settings for display/mutation decisions.
+ * Contains no credentials or other config fields.
  */
-export function updateWorkspaceSettings({ mode, workspaceRoots }) {
+export function getWorkspaceSettings() {
+  return {
+    mode: MCP_MODE,
+    configMode,
+    modeOverriddenByEnv: ENV_MODE !== undefined,
+    workspaceRootsOverriddenByEnv: ENV_WORKSPACE_ROOTS !== undefined,
+    workspaceRoots: WORKSPACE_ROOTS.map((entry) => ({ ...entry })),
+    configWorkspaceRoots: configWorkspaceRoots.map((entry) => ({ ...entry })),
+  };
+}
+
+let lastReloadError = '';
+/**
+ * Re-read mode/workspaceRoots from the config file and apply them immediately.
+ * Called before listing/calling tools so external edits (and settings-page saves
+ * from another process) take effect without a restart. A malformed file keeps the
+ * last good values instead of taking the server down; the error is logged once.
+ */
+export function reloadWorkspaceSettings() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(OAUTH_CONFIG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('top-level JSON value must be an object');
+    }
+    applyWorkspaceSettings(normalizeOAuthConfig(raw));
+    lastReloadError = '';
+  } catch (err) {
+    const message = `keeping previous workspace settings; cannot reload ${OAUTH_CONFIG_FILE}: ${err.message}`;
+    if (message !== lastReloadError) {
+      lastReloadError = message;
+      console.error(`[${SERVER_NAME}] WARNING: ${message}`);
+    }
+  }
+  return getWorkspaceSettings();
+}
+
+/**
+ * Persist workspace folders and/or the global mode to the gitignored config file,
+ * preserving every other config field (credentials are never returned), then apply
+ * the new values to the running server immediately. Omitted fields keep their
+ * current config values. workspaceRoots entries are path strings (inherit the
+ * global mode) or { path, mode } objects; { path, mode: null } also inherits.
+ * Environment overrides still win for their aspect until removed and restarted.
+ */
+export function updateWorkspaceSettings({ mode, workspaceRoots } = {}) {
   const current = ensureOAuthConfig();
-  const config = normalizeOAuthConfig({ ...current, mode, workspaceRoots });
+  const entries = workspaceRoots === undefined
+    ? current.workspaceRoots
+    : workspaceRoots.map((entry) => (entry && typeof entry === 'object' && entry.mode == null
+      ? entry.path
+      : entry));
+  const config = normalizeOAuthConfig({
+    ...current,
+    mode: mode === undefined ? current.mode : mode,
+    workspaceRoots: entries,
+  });
   writeOAuthConfig(config);
-  return config;
+  applyWorkspaceSettings(config);
+  return getWorkspaceSettings();
 }
 
 const INITIAL_OAUTH_CONFIG = ensureOAuthConfig();
@@ -258,38 +360,13 @@ export const OAUTH_APPROVAL_PASSWORD = ENV_APPROVAL_PASSWORD !== undefined
   ? ENV_APPROVAL_PASSWORD
   : INITIAL_OAUTH_CONFIG.approvalPassword;
 
+applyWorkspaceSettings(INITIAL_OAUTH_CONFIG);
+
 export const DEFAULT_CWD = process.env.GCM_DEFAULT_CWD || ROOT;
 export const MAX_OUTPUT_CHARS = positiveIntEnv('GCM_MAX_OUTPUT_CHARS', 120000, { min: 100 });
 export const MAX_TIMEOUT_SEC = positiveIntEnv('GCM_MAX_TIMEOUT_SEC', 600, { min: 1, max: 86400 });
 // Empty means "let wsl.exe use the user's default distribution".
 export const WSL_DEFAULT_DISTRO = process.env.GCM_WSL_DISTRO || '';
-
-/** Authorization mode: read-only (workspace browse only), edit (+ shell tools in edit
- * workspaces), allow-all (+ agy/dsh delegation). GCM_MODE overrides config mode. */
-export const MCP_MODE = (() => {
-  const mode = process.env.GCM_MODE || INITIAL_OAUTH_CONFIG.mode;
-  if (!['read-only', 'edit', 'allow-all'].includes(mode)) {
-    throw new Error('GCM_MODE must be read-only, edit or allow-all');
-  }
-  return mode;
-})();
-
-/** Directories the workspace tools may list/read, each with its authorization mode.
- * Config entries are path strings (inherit MCP_MODE) or {path, mode} objects.
- * GCM_WORKSPACE_ROOTS overrides config: path.delimiter separated, optional "|mode" suffix. */
-export const WORKSPACE_ROOTS = [...new Map(
-  (process.env.GCM_WORKSPACE_ROOTS !== undefined
-    ? process.env.GCM_WORKSPACE_ROOTS.split(path.delimiter).map((s) => s.trim()).filter(Boolean).map((s) => {
-      const sep = s.lastIndexOf('|');
-      const mode = sep > 0 ? s.slice(sep + 1).trim() : '';
-      return ['read-only', 'edit', 'allow-all'].includes(mode)
-        ? { path: s.slice(0, sep).trim(), mode } : { path: s };
-    })
-    : INITIAL_OAUTH_CONFIG.workspaceRoots)
-    .map((entry) => (typeof entry === 'string' ? { path: entry } : entry))
-    .map((entry) => ({ path: path.resolve(entry.path), mode: entry.mode || MCP_MODE }))
-    .map((entry) => [entry.path.toLowerCase(), entry]),
-).values()];
 
 /** Optional allow-list of directories the cwd argument may point to (path.delimiter separated). */
 export const ALLOWED_ROOTS = (process.env.GCM_ALLOWED_ROOTS || '')

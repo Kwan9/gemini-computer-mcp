@@ -31,6 +31,8 @@ const child = spawn(process.execPath, [path.join(rootDir, 'src', 'server.js'), '
     GCM_OAUTH_STORE: path.join(tempDir, 'oauth-store.json'),
     GCM_OAUTH_TOKEN_CACHE: path.join(tempDir, 'oauth-token.json'),
     GCM_OAUTH_CREDENTIALS: path.join(tempDir, 'legacy-none.json'),
+    GCM_MODE: undefined,
+    GCM_WORKSPACE_ROOTS: undefined,
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
@@ -119,6 +121,26 @@ if (saved.mode !== 'read-only' || saved.workspaceRoots.length !== 1
     || saved.workspaceRoots[0].path !== workspace || saved.workspaceRoots[0].mode !== 'edit'
     || saved.approvalPassword !== password || !saved.clientSecret) {
   throw new Error('saved config mismatch: ' + JSON.stringify({ mode: saved.mode, workspaceRoots: saved.workspaceRoots }));
+}
+// Saving applies to the running server immediately: raising the global mode
+// on the settings page is reflected by /health without a restart.
+res = await fetch(base + '/settings', { headers: authHeaders });
+body = await res.text();
+const csrfLive = body.match(/name="csrf" value="([^"]+)"/)[1];
+const csrfCookieLive = cookieFrom(res, 'gcm_settings_csrf');
+res = await fetch(base + '/settings', {
+  method: 'POST',
+  headers: {
+    cookie: `gcm_settings_session=${session}; gcm_settings_csrf=${csrfCookieLive}`,
+    'content-type': 'application/x-www-form-urlencoded',
+  },
+  body: new URLSearchParams({ csrf: csrfLive, mode: 'edit', path: workspace, wsMode: 'edit' }),
+  redirect: 'manual',
+});
+if (res.status !== 303) throw new Error('live save must redirect, got ' + res.status);
+const health = await (await fetch(base + '/health')).json();
+if (health.mode !== 'edit') {
+  throw new Error('settings save must apply live without restart, health mode=' + health.mode);
 }
 // Non-existent folder is rejected.
 res = await fetch(base + '/settings', { headers: authHeaders });

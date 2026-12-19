@@ -4,8 +4,8 @@
 // signing in with that password (the same passphrase used for OAuth consent).
 // When no approval password is configured, only direct loopback requests are
 // accepted, so a public tunnel cannot reach the page before a password exists.
-// Saving writes the local config file; the MCP server must be restarted for
-// the new workspace/mode settings to take effect.
+// Saving writes the local config file and applies to the running MCP server
+// immediately (the same live update the workspace_* MCP tools perform).
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -125,15 +125,15 @@ function settingsPage(req, res, { saved = false, error = '' } = {}) {
 <button type="button" class="remove">移除</button></div>`;
   }).join('');
   const envWarning = (process.env.GCM_MODE !== undefined || process.env.GCM_WORKSPACE_ROOTS !== undefined)
-    ? '<p class="notice">注意：目前已設定環境變數 GCM_MODE／GCM_WORKSPACE_ROOTS，其優先順序高於設定檔；在此儲存的設定須待移除環境變數並重新啟動後才會生效。</p>'
+    ? '<p class="notice">注意：目前已設定環境變數 GCM_MODE／GCM_WORKSPACE_ROOTS，其優先順序高於設定檔；受環境變數覆寫的項目在此儲存後仍不會生效，須移除環境變數並重新啟動。</p>'
     : '';
   const noPassword = !OAUTH_APPROVAL_PASSWORD
     ? '<p class="notice">尚未設定 approvalPassword，因此本頁僅允許本機直連存取。建議在設定檔填入至少 12 字元的核准密碼後重新啟動。</p>'
     : '';
   return page('MCP 設定', `
 <h1>MCP 設定</h1>
-<p>管理 workspace 資料夾與授權模式。儲存後寫入本機設定檔，<strong>重新啟動伺服器</strong>後生效。</p>
-${saved ? '<p class="notice">已儲存。請重新啟動伺服器使設定生效。</p>' : ''}
+<p>管理 workspace 資料夾與授權模式。儲存後寫入本機設定檔並<strong>立即生效</strong>，無須重新啟動伺服器；亦可在 MCP 客戶端以 workspace_set_mode／workspace_add／workspace_remove 即時切換（須經使用者核准）。</p>
+${saved ? '<p class="notice">已儲存並立即生效。</p>' : ''}
 ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
 ${envWarning}${noPassword}
 <form method="post" action="/settings">
