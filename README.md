@@ -10,7 +10,7 @@
 
 ## 功能特點
 
-- 21 個 MCP 工具：shell／委派（`pwsh`、`git_bash`、`wsl`、`run_command`、`agy`、`dsh`）、背景工作（`job_start`、`job_status`、`job_output`、`job_kill`）、workspace 瀏覽／搜尋／安全寫入（`workspace_roots`、`workspace_list`、`workspace_read`、`workspace_search`、`workspace_glob`、`workspace_write`、`workspace_patch`）、即時模式／資料夾管理（`workspace_set_mode`、`workspace_add`、`workspace_remove`）及 `environment_info`（實際列出的工具依目前模式而定，見模式表）。
+- 23 個 MCP 工具：shell／委派（`pwsh`、`git_bash`、`wsl`、`run_command`、`agy`、`dsh`）、背景工作（`job_start`、`job_list`、`job_status`、`job_output`、`job_kill`、`job_cleanup`）、workspace 瀏覽／搜尋／安全寫入（`workspace_roots`、`workspace_list`、`workspace_read`、`workspace_search`、`workspace_glob`、`workspace_write`、`workspace_patch`）、即時模式／資料夾管理（`workspace_set_mode`、`workspace_add`、`workspace_remove`）及 `environment_info`（實際列出的工具依目前模式而定，見模式表）。
 - 即時切換 workspace／模式：不必開設定頁或重啟伺服器，在 MCP 客戶端要求切換即可——`workspace_set_mode` 切換全域或單一 workspace 的模式，`workspace_add`／`workspace_remove` 增減資料夾；變更寫入本機設定檔並立即生效，工具清單隨模式更新。這三個工具標記為 `destructiveHint`，客戶端應先請使用者核准（見「安全性」）。
 - Workspace 資料夾：不預設任何資料夾；使用者在自己的本機設定中填寫 `workspaceRoots` 後，客戶端可用類似 `@folder` 的方式瀏覽／讀取該資料夾（見「MCP 工具」）；路徑不可跳出 root，敏感檔拒讀。
 - 統一授權模式：全域 `mode` 或每個 workspace 的 `mode`（`read-only` 預設／`edit`／`allow-all`）一次授權該範圍內的工具，不需逐工具核准；危險操作仍由客戶端依 annotations 提示確認。
@@ -22,9 +22,11 @@
   - Refresh Token 輪替、Client Credentials、Revocation（RFC 7009）、Introspection（RFC 7662）
   - Resource Indicators（RFC 8707）、`iss` 回應參數（RFC 9207）
 - Client ID / Client Secret / Scope / TTL / Public URL / 同意頁核准密碼全部可由 `config/oauth/config.json` 調整；憑證未設定時自動產生。
-- 指令逾時與 MCP 請求取消（`AbortSignal`）均會終止整個 process tree；stdout／stderr 以 `StringDecoder('utf8')` 解碼，避免多位元組 UTF-8 字元跨 chunk 亂碼；具備輸出上限與 JSONL 稽核記錄。
-- 支援背景工作（`job_start`／`job_status`／`job_output`／`job_kill`），並以 `MAX_JOBS=50`、1 小時 TTL 與單串流輸出上限控制記憶體。
-- `agy` 失敗時自動分類為結構化錯誤（`quota_exhausted`／`auth_error`／`timeout`／`cancelled`／`execution_error`），並附上 `exit_code`、耗時與錯誤摘要。
+- 指令逾時與 MCP 請求取消（`AbortSignal`）均會終止整個 process tree；stdout／stderr 以 `StringDecoder('utf8')` 解碼，避免多位元組 UTF-8 字元跨 chunk 亂碼；輸出超過上限時保留 **head（60%）+ tail（40%）**，避免遺失末尾錯誤摘要；寫入 JSONL 稽核前會遮罩常見密鑰／token，並從子行程環境移除 `GCM_APPROVAL_PASSWORD`、`GCM_CLIENT_SECRET`、`GCM_OAUTH_*` 等伺服器專用變數。
+- 支援背景工作（`job_start`／`job_list`／`job_status`／`job_output`／`job_kill`／`job_cleanup`），支援 `wait_sec` 等候完成與 `tail: true` 讀取尾端輸出，並以 `MAX_JOBS=50`、1 小時 TTL 與單串流輸出上限控制記憶體。
+- `agy` 與 `dsh` 失敗時自動分類為結構化錯誤（`agy`：`quota_exhausted`／`auth_error`／`timeout`／`cancelled`／`execution_error`；`dsh`：`missing_credential`／`auth_error`／`quota_exhausted`／`session_not_found`／`profile_unsupported`／`timeout`／`cancelled`／`execution_error`），並附上 `exit_code`、耗時與錯誤摘要。
+- 內建原創向量與多尺寸點陣圖示（`assets/icon.svg`、`icon-32/48/64/128/192.png`、`favicon.ico`），透過 HTTP 靜態路由、MCP `serverInfo.icons`（HTTP 為公開 URL，stdio 為內嵌 SVG data URI）及 OAuth AS metadata `logo_uri` 對外宣告。
+- 支援 MCP **Resources**（`gcm://workspaces`、`gcm://environment`、`gcm://jobs` 及 `gcm://workspace/{workspace}/{path}` 範本）、**Prompts**（4 個唯讀／安全導向範本）、**Progress Notifications**（`notifications/progress`，在 stateless HTTP 下安全降級為 no-op），以及部分唯讀／狀態工具的 **Structured Output**（`outputSchema` + `structuredContent`，同時保留完整純文字 `content` 作為 fallback）。
 - 僅 Windows 專用；僅尋找並使用 PowerShell 7（`pwsh.exe`），不呼叫舊版 Windows PowerShell 5.1。
 
 ---
@@ -40,7 +42,8 @@ gemini-computer-mcp
   ├─ server.js         MCP Server + Express
   ├─ oauth.js          OAuth 2.1 AS/RS（metadata、DCR、authorize/token、revoke/introspect）
   ├─ oauth-store.js    clients 與 access/refresh tokens（只存 hash）
-  ├─ tools.js          21 個 MCP 工具定義與 JSON Schema
+  ├─ tools.js          23 個 MCP 工具定義與 JSON Schema
+  ├─ resources-prompts.js  MCP Resources／ResourceTemplates／Prompts 處理器
   ├─ jobs.js           背景工作管理（啟動、狀態、增量輸出、終止、TTL／上限清理）
   ├─ settings.js       /settings 設定頁（workspace／模式，儲存後立即生效）
   ├─ runner.js         spawn、StringDecoder UTF-8、逾時、取消、輸出上限、稽核
@@ -304,7 +307,7 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 | `wsl` | 以 `wsl.exe [-d <distro>] -- bash -lc` 在 WSL 發行版執行 Linux 指令；未指定 `distro` 時使用系統預設發行版 | 60s / 600s |
 | `run_command` | 通用 shell selector：`pwsh` / `gitbash` / `wsl` | 60s / 600s |
 | `agy` | 以 `agy.exe -p <prompt> --output-format text` 非互動模式委派任務；可選 `skip_permissions` | 300s / 1800s |
-| `dsh` | 以 DeepSeek Harness headless（`--approval-policy never`，非互動自動執行）執行單一任務；prompt 經 stdin 傳入 | 300s / 1800s |
+| `dsh` | 以 DeepSeek Harness `headless` profile（`--approval-policy never`，非互動自動執行）執行單一任務；prompt 經 stdin 傳入，可選 `json_events: true`（`--json`）。`desktop` profile 由 Electron 獨佔管理，無法經 CLI 啟動 | 300s / 1800s |
 | `workspace_roots` | 列出已設定的 workspace 資料夾（名稱／索引／路徑） | 即時 |
 | `workspace_list` | 列出 workspace 內目錄（可遞迴，跳過 `.git`／`node_modules`，上限 1000 項） | 即時 |
 | `workspace_read` | 以行號讀取 workspace 內 UTF-8 文字檔（回報 `bom=yes|no`，偵測無效 UTF-8 位元組並發出警告；可指定起始行／行數／字元上限） | 即時 |
@@ -313,9 +316,11 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 | `workspace_write` | 在 workspace 內建立或覆寫 UTF-8 文字檔（需 `edit` 或更高模式；上限 2 MB，檢查父目錄 realpath 防範 symlink 跳出，可選 `bom`） | 即時 |
 | `workspace_patch` | 安全進行精準文字替換（需 `edit` 或更高模式；找不到目標或出現多重匹配且未指定 `replace_all=true` 時拒改且不動原檔；保留既有 BOM 與 CRLF／LF） | 即時 |
 | `job_start` | 在背景啟動 shell（`pwsh`／`gitbash`／`wsl`，需 `edit`）或 CLI 代理（`agy`／`dsh`，需 `allow-all`），立即回傳 `job_id` | 背景（shell 600s／CLI 1800s） |
-| `job_status` | 查詢指定 `job_id` 的狀態與中繼資料；省略 `job_id` 時列出所有追蹤中的工作（失敗的 `agy` 工作會附上 `error_category`） | 即時 |
-| `job_output` | 以 `stream`（`both`／`stdout`／`stderr`）、`offset` 與 `max_chars` 讀取或增量輪詢背景工作輸出 | 即時 |
+| `job_list` | 列出追蹤中的背景工作，可選 `state` 篩選 | 即時 |
+| `job_status` | 查詢指定 `job_id` 的狀態與中繼資料，可選 `wait_sec`（0–60s）等候完成；省略 `job_id` 時等同 `job_list`（失敗的 `agy`／`dsh` 工作會附上 `error_category`） | 即時（可等候 60s） |
+| `job_output` | 以 `stream`（`both`／`stdout`／`stderr`）、`offset`、`tail: true`（尾端讀取）與 `max_chars` 讀取或增量輪詢背景工作輸出 | 即時 |
 | `job_kill` | 依 `job_id` 以 process tree 終止執行中的背景工作（授權比照該工作目標模式） | 即時 |
+| `job_cleanup` | 移除已結束的背景工作（可指定 `job_id` 或 `older_than_sec`）；不影響執行中的工作 | 即時 |
 | `workspace_set_mode` | 即時切換授權模式：指定 `workspace`（名稱／索引／絕對路徑）改單一資料夾模式，省略則改全域預設模式；`mode` 為 `read-only`／`edit`／`allow-all`，須 `confirm: true`。寫入設定檔並立即生效，工具清單隨之更新 | 即時 |
 | `workspace_add` | 即時新增 workspace 資料夾：`path` 須為已存在資料夾的絕對路徑（拒絕檔案系統根目錄），`mode` 預設 `read-only`，須 `confirm: true`；已存在的資料夾給 `mode` 時更新其模式 | 即時 |
 | `workspace_remove` | 即時移除 workspace 設定（名稱／索引／絕對路徑），須 `confirm: true`；只移除設定，**不刪除資料夾本身** | 即時 |
@@ -332,7 +337,7 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 | 模式 | 授權範圍 |
 |---|---|
 | `read-only`（預設） | `workspace_roots`／`workspace_list`／`workspace_read`／`workspace_search`／`workspace_glob`／`environment_info`，以及三個 workspace 管理工具（`workspace_set_mode`／`workspace_add`／`workspace_remove`，在任何模式都列出，否則無法調高模式；標記 `destructiveHint`，應經使用者核准）；寫入、背景工作、shell 與委派工具不列出、不可呼叫 |
-| `edit` | 上列 + `pwsh`／`git_bash`／`wsl`／`run_command`、`workspace_write`／`workspace_patch`、`job_start`／`job_status`／`job_output`／`job_kill`（但 `cwd` 或檔案必須位於 `edit` 或更高模式 workspace 內；`job_start` 啟動 `agy`／`dsh` 仍需 `allow-all`） |
+| `edit` | 上列 + `pwsh`／`git_bash`／`wsl`／`run_command`、`workspace_write`／`workspace_patch`、`job_start`／`job_list`／`job_status`／`job_output`／`job_kill`／`job_cleanup`（但 `cwd` 或檔案必須位於 `edit` 或更高模式 workspace 內；`job_start` 啟動 `agy`／`dsh` 仍需 `allow-all`） |
 | `allow-all` | 上列 + `agy`／`dsh` 委派（含透過 `job_start` 在背景執行；同樣以 `cwd` 所屬 workspace 模式判定） |
 
 - `cwd` 不在任何 workspace 內時，以全域 `mode` 判定；全域預設 `read-only`，即未設定 workspace 的資料夾不能執行 shell。
@@ -361,6 +366,8 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 ```powershell
 npm test                # 隔離測試（需要 PowerShell 7）：設定檔驗證 + OAuth 安全回歸 + workspace + 即時切換 + 設定頁 + stdio smoke + 新功能測試
 npm run test:new        # 新功能測試：背景工作、取消、workspace search/glob/write/patch、agy 錯誤分類、UTF-8 BOM/跨 chunk 解碼
+npm run test:upgrade    # 升級測試：圖示路由與宣告、head+tail 截斷、稽核遮罩、子行程環境過濾、job_list/wait_sec/tail/cleanup、dsh 錯誤分類
+npm run test:protocol   # 協定測試：Resources、Prompts、Progress Notifications、Structured Output 與 23 工具 schema 相容性
 npm run test:workspace  # workspace roots/list/read 與跳出 root／敏感檔拒讀
 npm run test:workspace-admin  # workspace_add/set_mode/remove 即時切換、持久化與安全拒絕
 npm run test:settings   # 設定頁登入／CSRF／儲存 workspace 與模式
@@ -379,7 +386,36 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 - `test/workspace.mjs`：以暫存 workspace root spawn stdio 伺服器，驗證 `workspace_roots`／`workspace_list`／`workspace_read`，以及 `../`、root 外絕對路徑與 `.env` 被拒；並驗證 `GCM_WORKSPACE_ROOTS` 覆寫時即時新增被拒絕。
 - `test/workspace-admin.mjs`：以暫存設定檔（`read-only`、無 workspace）spawn stdio 伺服器，驗證管理工具在唯讀模式仍列出且標記 `destructiveHint`、未確認／相對路徑／不存在資料夾／檔案／檔案系統根目錄／非法模式被拒、新增與切換模式即時反映在工具清單並寫入設定檔（且不外洩密鑰）、外部編輯設定檔熱載入、移除不刪資料夾。
 - `test/stdio-smoke.mjs`：以暫存 `GCM_OAUTH_CONFIG` spawn `node src/server.js --stdio`，驗證工具清單、`environment_info` 與 `pwsh` 呼叫；不要求安裝 `agy` 或 `dsh`，也不碰真實設定檔。
-- `test/new-features.mjs`：驗證 `StringDecoder` 跨 chunk 多位元組 UTF-8、`AbortSignal` 取消行程、`classifyAgyError` 分類、`workspace_read` BOM／無效 UTF-8 偵測、`workspace_search`／`workspace_glob`（含跳出與敏感檔過濾）、`workspace_write`／`workspace_patch`（模式門檻、BOM／CRLF 保留、不匹配／歧義不改檔），以及 `job_start`／`job_status`／`job_output`／`job_kill` 與 schema 規範。
+- `test/new-features.mjs`：驗證 `StringDecoder` 跨 chunk 多位元組 UTF-8、`AbortSignal` 取消行程、`classifyAgyError` 分類、`workspace_read` BOM／無效 UTF-8 偵測、`workspace_search`／`workspace_glob`（含跳出與敏感檔過濾）、`workspace_write`／`workspace_patch`（模式門檻、BOM／CRLF 保留、不匹配／歧義不改檔），以及 `job_start`／`job_list`／`job_status`／`job_output`／`job_kill`／`job_cleanup` 與 schema 規範。
+
+---
+
+## MCP 協定進階能力（Resources／Prompts／Progress／Structured Output）
+
+### Resources（唯讀）
+- `gcm://workspaces`（`application/json`）：已設定的 workspace roots、名稱與模式（不含密鑰）。
+- `gcm://environment`（`application/json`）：OS、Node 版本、授權模式與執行檔偵測結果（不含密鑰）。
+- `gcm://jobs`（`application/json`，需 `edit` 或更高模式）：目前追蹤中的背景工作摘要。
+- `gcm://workspace/{workspace}/{path}`（Resource Template）：讀取 workspace 內 UTF-8 文字檔（路徑斜線須 URL-encode）。強制執行：
+  - `decodeURIComponent` 嚴格解碼，拒絕 malformed percent-encoding、double-encoding（`%252e`／`%252f`／`%255c`）、NUL（`%00`）、反斜線與 `..` 跳出。
+  - `realpathSync` 檢查防止 symlink／junction 跳出 root。
+  - 敏感檔拒讀（`.env`、`.git`、私鑰、`config/oauth/config.json`、`oauth-store.json`、`oauth-token.json`）。
+  - 二進位檔偵測、無效 UTF-8 拒讀、單檔上限 2 MB，並依副檔名回傳 `mimeType`。
+
+### Prompts（唯讀／安全導向）
+- `review-workspace`（選用 `workspace`、`focus`）：以唯讀工具檢視專案結構與重點程式碼。
+- `summarize-file`（必填 `path`、選用 `workspace`）：讀取並摘要單一檔案。
+- `git-status-check`（選用 `workspace`）：以唯讀指令檢查 git 狀態與差異（不會要求自動提權、commit 或 push）。
+- `safe-test-plan`（選用 `workspace`、`scope`）：根據專案測試架構提出非破壞性驗證計畫。
+
+### Progress Notifications（`notifications/progress`）
+- 當客戶端在 `tools/call` 的 `_meta.progressToken` 傳入 token，伺服器會對耗時工具（`pwsh`、`git_bash`、`wsl`、`run_command`、`agy`、`dsh`、`job_status` 含 `wait_sec > 0`、`workspace_search`）以節流間隔（>= 250ms）發送進度通知，並在完成、取消或出錯時立即停止。
+- **傳輸支援差異**：**stdio** 傳輸會完整送達 `notifications/progress`；**stateless Streamable HTTP** 因無 server-initiated push 通道，會安全降級為 no-op，不拋錯、不阻塞、不影響工具輸出。
+
+### Structured Output（`outputSchema` + `structuredContent`）
+- 已為結構明確的 8 個唯讀／狀態工具提供簡潔 `outputSchema` 與對應 `structuredContent`：`workspace_roots`、`workspace_list`、`workspace_search`、`workspace_glob`、`job_list`、`job_status`、`job_cleanup`、`environment_info`。
+- 全部 23 個工具的 `inputSchema` 與 `outputSchema` 均**不使用** `$schema`、`additionalProperties`、`$defs`、`const`、`$ref`，並於回應中始終保留完整純文字 `content` 作為相容 fallback。
+- 錯誤回應（`isError: true`）不會附加 `structuredContent`，避免觸發 SDK schema 驗證錯誤。
 
 ---
 
