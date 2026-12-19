@@ -267,7 +267,7 @@ let codeTokens;
 
   const client = await mcpClient(codeTokens.access_token);
   const listed = await client.listTools();
-  ok(listed.tools.length === 7, 'PKCE access token can list MCP tools');
+  ok(listed.tools.some((t) => t.name === 'workspace_set_mode') && listed.tools.some((t) => t.name === 'environment_info'), 'PKCE access token can list MCP tools (incl. workspace admin)');
   await client.close();
 
   const refreshed = await postForm(`${BASE}/oauth/token`, {
@@ -283,7 +283,7 @@ let codeTokens;
 
   const client2 = await mcpClient(rotated.access_token);
   const tools2 = await client2.listTools();
-  ok(tools2.tools.length === 7, 'rotated access token works on /mcp');
+  ok(tools2.tools.some((t) => t.name === 'environment_info'), 'rotated access token works on /mcp');
   await client2.close();
 
   // Revoke rotated refresh token via RFC 7009

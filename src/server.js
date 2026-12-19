@@ -7,43 +7,59 @@ import { ListToolsRequestSchema, CallToolRequestSchema, McpError, ErrorCode } fr
 import {
   SERVER_NAME, SERVER_VERSION, HOST, PORT, MCP_PATH, DEFAULT_PUBLIC_URL,
   OAUTH_CONFIG_FILE, OAUTH_TOKEN_CACHE_FILE, OAUTH_STORE_FILE, OAUTH_ACCESS_TOKEN_TTL_SEC, OAUTH_SCOPES, MCP_MODE,
+  reloadWorkspaceSettings,
 } from './config.js';
-import { TOOLS, TOOL_INDEX } from './tools.js';
+import { listTools, findTool } from './tools.js';
 import { registerOAuthRoutes, requireOAuth } from './oauth.js';
 import { registerSettingsRoutes } from './settings.js';
 import { ensureProvisionedClient } from './oauth-store.js';
 
-const INSTRUCTIONS = [
-  'This server exposes the local Windows machine of the user.',
-  'Tools: pwsh (PowerShell 7 only), git_bash (Git for Windows MSYS2 bash), wsl (Linux bash inside WSL, default WSL distribution), run_command (shell selector), agy (Antigravity CLI print mode), dsh (DeepSeek Harness headless), workspace_roots/workspace_list/workspace_read (browse configured code folders), environment_info.',
-  'When the user refers to a project/code folder, call workspace_roots first, then workspace_list and workspace_read with paths relative to that root instead of shell commands.',
-  `Authorization mode is unified per workspace (global default: ${MCP_MODE}): read-only = browse only, edit = shell tools with cwd inside that workspace, allow-all = also agy/dsh. Do not ask per-tool approval inside the granted mode; still confirm destructive operations with the user.`,
-  'Prefer pwsh for Windows files/processes, git_bash for Unix-style text tools on Windows, wsl for Linux-only tooling.',
-  'Always inspect exit_code, stdout and stderr. Commands are real and can modify or delete data, so keep destructive actions intentional and explain them.',
-  'Keep individual calls short when connected through a web chat because remote RPC timeouts can be near 60 seconds.',
-].join(' ');
+function instructions() {
+  return [
+    'This server exposes the local Windows machine of the user.',
+    'Tools: pwsh (PowerShell 7 only), git_bash (Git for Windows MSYS2 bash), wsl (Linux bash inside WSL, default WSL distribution), run_command (shell selector), agy (Antigravity CLI print mode), dsh (DeepSeek Harness headless), job_start/job_status/job_output/job_kill (background jobs), workspace_roots/workspace_list/workspace_read/workspace_search/workspace_glob (browse/search configured code folders), workspace_write/workspace_patch (safe UTF-8 file edits in edit/allow-all mode), workspace_set_mode/workspace_add/workspace_remove (change workspace folders and authorization mode live), environment_info.',
+    'When the user refers to a project/code folder, call workspace_roots first, then workspace_list/workspace_glob/workspace_search/workspace_read (and workspace_write/workspace_patch when editing in edit/allow-all mode) with paths relative to that root instead of shell commands.',
+    `Authorization mode is unified per workspace (global default: ${MCP_MODE}): read-only = browse only, edit = shell tools with cwd inside that workspace, allow-all = also agy/dsh. Do not ask per-tool approval inside the granted mode; still confirm destructive operations with the user.`,
+    'If a needed tool is missing because the mode is too low, or the user asks to switch mode or add/remove a workspace folder, use workspace_set_mode/workspace_add/workspace_remove. They apply immediately without a restart, but only call them when the user explicitly asked for that change and approved it (confirm=true); never raise your own mode on your own initiative.',
+    'Prefer pwsh for Windows files/processes, git_bash for Unix-style text tools on Windows, wsl for Linux-only tooling.',
+    'Always inspect exit_code, stdout and stderr. Commands are real and can modify or delete data, so keep destructive actions intentional and explain them.',
+    'Keep individual calls short when connected through a web chat because remote RPC timeouts can be near 60 seconds; use job_start/job_status/job_output/job_kill for long-running tasks.',
+  ].join(' ');
+}
+
+const WORKSPACE_ADMIN_TOOLS = new Set(['workspace_set_mode', 'workspace_add', 'workspace_remove']);
 
 function buildServer() {
   const server = new Server(
     { name: SERVER_NAME, version: SERVER_VERSION },
-    { capabilities: { tools: {} }, instructions: INSTRUCTIONS },
+    { capabilities: { tools: { listChanged: true } }, instructions: instructions() },
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: TOOLS.map(({ name, title, description, inputSchema, annotations }) => ({
-      name, title, description, inputSchema, annotations,
-    })),
-  }));
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    // Pick up mode/workspace changes (admin tools, settings page, config edits)
+    // so the list always reflects the current authorization mode.
+    reloadWorkspaceSettings();
+    return {
+      tools: listTools().map(({ name, title, description, inputSchema, annotations }) => ({
+        name, title, description, inputSchema, annotations,
+      })),
+    };
+  });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const { name, arguments: rawArgs } = request.params || {};
-    const tool = TOOL_INDEX.get(name);
+    reloadWorkspaceSettings();
+    const tool = findTool(name);
     if (!tool) {
       throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
     }
     const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
     try {
-      const result = await tool.run(args);
+      const result = await tool.run(args, { signal: extra?.signal });
+      if (!result.isError && WORKSPACE_ADMIN_TOOLS.has(name)) {
+        // The available tool set may have changed with the mode; tell the client.
+        try { await server.sendToolListChanged(); } catch { /* stateless HTTP has no push channel */ }
+      }
       return {
         content: [{ type: 'text', text: typeof result.text === 'string' ? result.text : String(result.text) }],
         isError: Boolean(result.isError),
@@ -87,6 +103,7 @@ function startHttp() {
   app.use(express.json({ limit: '4mb' }));
 
   app.get('/health', (_req, res) => {
+    reloadWorkspaceSettings();
     res.json({
       ok: true,
       name: SERVER_NAME,
