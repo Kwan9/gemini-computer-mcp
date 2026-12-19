@@ -17,7 +17,10 @@ import {
   ensureOAuthConfig,
 } from './config.js';
 
-const EMPTY_STORE = () => ({ version: 1, clients: {}, access_tokens: {}, refresh_tokens: {} });
+const EMPTY_STORE = () => ({
+  version: 1, clients: {}, access_tokens: {}, refresh_tokens: {},
+  pending_authorizations: {}, authorization_codes: {}, consumed_authorizations: {},
+});
 
 export const nowSec = () => Math.floor(Date.now() / 1000);
 
@@ -33,6 +36,21 @@ function hashClientSecret(secret, saltHex) {
   return crypto.scryptSync(String(secret), Buffer.from(saltHex, 'hex'), 32).toString('hex');
 }
 
+// Buckets are plain objects keyed by id/hash. Some external tools rewrite the
+// store with a bucket wrapped in a one-element array; named properties added
+// to an array are dropped by JSON.stringify, which would silently lose new
+// clients/tokens, so unwrap that shape back into a plain object on load.
+function normalizeBucket(value) {
+  if (Array.isArray(value)) {
+    const merged = {};
+    for (const entry of value) {
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) Object.assign(merged, entry);
+    }
+    return merged;
+  }
+  return value && typeof value === 'object' ? value : {};
+}
+
 export function loadStore() {
   let text;
   try {
@@ -43,7 +61,8 @@ export function loadStore() {
   }
   let parsed;
   try {
-    parsed = JSON.parse(text);
+    // Tolerate a UTF-8 BOM added by Windows editors or scripts rewriting the store.
+    parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
   } catch (err) {
     throw new Error(`Cannot parse OAuth store (${OAUTH_STORE_FILE}): ${err.message}`);
   }
@@ -52,9 +71,12 @@ export function loadStore() {
   }
   return {
     version: 1,
-    clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
-    access_tokens: parsed.access_tokens && typeof parsed.access_tokens === 'object' ? parsed.access_tokens : {},
-    refresh_tokens: parsed.refresh_tokens && typeof parsed.refresh_tokens === 'object' ? parsed.refresh_tokens : {},
+    clients: normalizeBucket(parsed.clients),
+    access_tokens: normalizeBucket(parsed.access_tokens),
+    refresh_tokens: normalizeBucket(parsed.refresh_tokens),
+    pending_authorizations: normalizeBucket(parsed.pending_authorizations),
+    authorization_codes: normalizeBucket(parsed.authorization_codes),
+    consumed_authorizations: normalizeBucket(parsed.consumed_authorizations),
   };
 }
 
@@ -336,4 +358,75 @@ export function ensureProvisionedClient({ force = false } = {}) {
     configFile: OAUTH_CONFIG_FILE,
     rotated: Boolean(force),
   };
+}
+
+// Pending consent requests and authorization codes are persisted (keyed by SHA-256
+// hashes) so a server restart between rendering the consent page and the approve
+// POST does not invalidate the request. Consumed requests are kept briefly so a
+// duplicate approve submission (browser retry / double click) returns the same
+// redirect instead of an invalid_request error.
+function pruneAuthorizationState(store) {
+  const now = nowSec();
+  for (const bucket of ['pending_authorizations', 'authorization_codes', 'consumed_authorizations']) {
+    for (const [key, rec] of Object.entries(store[bucket])) {
+      if (!rec || typeof rec.expiresAt !== 'number' || rec.expiresAt <= now) delete store[bucket][key];
+    }
+  }
+}
+
+export function savePendingAuthorization(pending) {
+  const store = loadStore();
+  pruneAuthorizationState(store);
+  const { csrf, ...rest } = pending;
+  store.pending_authorizations[sha256Hex(pending.requestId)] = {
+    ...rest,
+    csrfHash: csrf ? sha256Hex(csrf) : pending.csrfHash,
+  };
+  saveStore(store);
+}
+
+export function getPendingAuthorization(requestId) {
+  const store = loadStore();
+  return store.pending_authorizations[sha256Hex(requestId)] || null;
+}
+
+export function deletePendingAuthorization(requestId) {
+  const store = loadStore();
+  if (delete store.pending_authorizations[sha256Hex(requestId)]) saveStore(store);
+}
+
+export function countPendingAuthorizations() {
+  const store = loadStore();
+  pruneAuthorizationState(store);
+  return Object.keys(store.pending_authorizations).length;
+}
+
+export function saveAuthorizationCode(code, record) {
+  const store = loadStore();
+  pruneAuthorizationState(store);
+  store.authorization_codes[sha256Hex(code)] = record;
+  saveStore(store);
+}
+
+export function consumeAuthorizationCode(code) {
+  const store = loadStore();
+  const key = sha256Hex(code);
+  const record = store.authorization_codes[key] || null;
+  if (record) {
+    delete store.authorization_codes[key];
+    saveStore(store);
+  }
+  return record;
+}
+
+export function saveConsumedAuthorization(requestId, record) {
+  const store = loadStore();
+  pruneAuthorizationState(store);
+  store.consumed_authorizations[sha256Hex(requestId)] = record;
+  saveStore(store);
+}
+
+export function getConsumedAuthorization(requestId) {
+  const store = loadStore();
+  return store.consumed_authorizations[sha256Hex(requestId)] || null;
 }

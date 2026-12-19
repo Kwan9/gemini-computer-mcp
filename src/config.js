@@ -156,7 +156,8 @@ export function ensureOAuthConfig({ rotate = false } = {}) {
     let text;
     try {
       text = fs.readFileSync(OAUTH_CONFIG_FILE, 'utf8');
-      raw = JSON.parse(text);
+      // Tolerate a UTF-8 BOM added by Windows editors or scripts rewriting the config.
+      raw = JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch (err) {
       throw new Error(`Cannot parse ${OAUTH_CONFIG_FILE}: ${err.message}. Fix or delete the file to regenerate it.`);
     }

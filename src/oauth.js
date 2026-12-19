@@ -16,6 +16,9 @@ import {
 import {
   createClient, getClient, verifyClientSecret, issueTokenSet, verifyAccessToken,
   consumeRefreshToken, revokeToken, introspectToken, randomToken, sha256Hex, nowSec, countDynamicClients,
+  savePendingAuthorization, getPendingAuthorization, deletePendingAuthorization,
+  countPendingAuthorizations, saveAuthorizationCode, consumeAuthorizationCode,
+  saveConsumedAuthorization, getConsumedAuthorization,
 } from './oauth-store.js';
 
 const PENDING_AUTH_TTL_SEC = 600;
@@ -24,8 +27,6 @@ const MAX_DYNAMIC_CLIENTS = 200;
 const APPROVAL_MAX_FAILURES = 10;
 const APPROVAL_MAX_ATTEMPTS_PER_REQUEST = 5;
 const APPROVAL_LOCKOUT_MS = 60_000;
-const pendingAuthorizations = new Map(); // request_id -> pending authorization request
-const authorizationCodes = new Map(); // sha256(code) -> authorization code record
 let approvalFailures = 0;
 let approvalBlockedUntil = 0;
 
@@ -68,13 +69,8 @@ function pkceS256(verifier) {
 }
 
 function pruneTransient() {
-  const now = nowSec();
-  for (const [id, pending] of pendingAuthorizations) {
-    if (pending.expiresAt <= now) pendingAuthorizations.delete(id);
-  }
-  for (const [key, code] of authorizationCodes) {
-    if (code.expiresAt <= now) authorizationCodes.delete(key);
-  }
+  // Pending authorizations and codes live in the persistent OAuth store and are
+  // pruned on write there; nothing transient is kept in process memory.
 }
 
 /** Resolve requested scope against the client's allowed scopes ∩ server supported scopes. */
@@ -376,7 +372,7 @@ function renderConsentPage(req, pending) {
 function handleAuthorizeGet(req, res) {
   res.set('Cache-Control', 'no-store');
   pruneTransient();
-  if (pendingAuthorizations.size >= MAX_PENDING_AUTH) {
+  if (countPendingAuthorizations() >= MAX_PENDING_AUTH) {
     res.set('Retry-After', '60');
     return res.status(429).type('text/plain').send('OAuth error: temporarily_unavailable (too many pending authorization requests)');
   }
@@ -438,9 +434,17 @@ function handleAuthorizeGet(req, res) {
     state,
     expiresAt: nowSec() + PENDING_AUTH_TTL_SEC,
   };
-  pendingAuthorizations.set(requestId, pending);
+  savePendingAuthorization(pending);
 
-  res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'");
+  // Browsers apply form-action to every hop of the redirect chain that
+  // follows the form POST, not just the first one. OAuth clients commonly
+  // receive the code on a dedicated redirect endpoint (for example Google's
+  // oauth-redirect host) that then forwards to the application origin, so
+  // allowing only that first origin still leaves the consent popup stuck on
+  // this page even though the authorization code was issued. Allow https
+  // redirect targets; the form itself posts to this origin and approval
+  // still requires the CSRF token plus the server approval password.
+  res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https:; frame-ancestors 'none'");
   res.set('X-Frame-Options', 'DENY');
   res.set('Referrer-Policy', 'no-referrer');
   res.status(200).type('html').send(renderConsentPage(req, pending));
@@ -453,14 +457,29 @@ function handleAuthorizePost(req, res) {
   const requestId = typeof b.request_id === 'string' ? b.request_id : '';
   const csrf = typeof b.csrf === 'string' ? b.csrf : '';
   const decision = typeof b.decision === 'string' ? b.decision : '';
-  const pending = requestId ? pendingAuthorizations.get(requestId) : null;
-  if (!pending || pending.expiresAt <= nowSec() || !csrf || !safeEqualString(csrf, pending.csrf)) {
+  const pending = requestId ? getPendingAuthorization(requestId) : null;
+  if (!pending || pending.expiresAt <= nowSec() || !csrf || !safeEqualString(sha256Hex(csrf), pending.csrfHash || '')) {
+    // Idempotent approve: a duplicate submission of an already-approved request
+    // (browser retry, double click, proxy resend) returns the same redirect,
+    // provided the approval password is presented again.
+    const consumed = requestId && decision === 'approve' ? getConsumedAuthorization(requestId) : null;
+    const replayPassword = typeof b.approval_password === 'string' ? b.approval_password : '';
+    if (consumed && consumed.expiresAt > nowSec() && csrf
+        && safeEqualString(sha256Hex(csrf), consumed.csrfHash || '')
+        && OAUTH_APPROVAL_PASSWORD && replayPassword
+        && safeEqualString(replayPassword, OAUTH_APPROVAL_PASSWORD)) {
+      return redirectWith(res, consumed.redirectUri, {
+        code: consumed.code, state: consumed.state, iss: getPublicUrl(req),
+      });
+    }
+    const reason = !pending ? 'not_found' : pending.expiresAt <= nowSec() ? 'expired' : 'csrf_mismatch';
+    console.error(`[oauth] authorize POST rejected: ${reason}`);
     return res.status(400).set('X-Frame-Options', 'DENY').type('text/plain')
       .send('OAuth error: invalid_request (authorization request is invalid or expired; restart the sign-in flow)');
   }
   const iss = getPublicUrl(req);
   if (decision !== 'approve') {
-    pendingAuthorizations.delete(requestId);
+    deletePendingAuthorization(requestId);
     return redirectError(res, pending.redirectUri, {
       error: 'access_denied', error_description: 'The resource owner denied the request', state: pending.state, iss,
     });
@@ -486,20 +505,28 @@ function handleAuthorizePost(req, res) {
       approvalFailures = 0;
       approvalBlockedUntil = nowMs + APPROVAL_LOCKOUT_MS;
     }
-    if (pending.failedAttempts >= APPROVAL_MAX_ATTEMPTS_PER_REQUEST) pendingAuthorizations.delete(requestId);
+    if (pending.failedAttempts >= APPROVAL_MAX_ATTEMPTS_PER_REQUEST) deletePendingAuthorization(requestId);
+    else savePendingAuthorization(pending);
     return res.status(403).set('X-Frame-Options', 'DENY').type('text/plain')
       .send('OAuth error: access_denied (invalid approval password)');
   }
   approvalFailures = 0;
-  pendingAuthorizations.delete(requestId);
+  deletePendingAuthorization(requestId);
   const code = randomToken('gcm_code_', 32);
-  authorizationCodes.set(sha256Hex(code), {
+  saveAuthorizationCode(code, {
     clientId: pending.clientId,
     redirectUri: pending.redirectUri,
     codeChallenge: pending.codeChallenge,
     scope: pending.scope,
     resource: pending.resource,
     expiresAt: nowSec() + OAUTH_AUTH_CODE_TTL_SEC,
+  });
+  saveConsumedAuthorization(requestId, {
+    csrfHash: pending.csrfHash,
+    redirectUri: pending.redirectUri,
+    code,
+    state: pending.state,
+    expiresAt: nowSec() + PENDING_AUTH_TTL_SEC,
   });
   return redirectWith(res, pending.redirectUri, { code, state: pending.state, iss });
 }
@@ -531,9 +558,7 @@ function handleToken(req, res) {
     if (!code || !redirectUri || !verifier) {
       return tokenError(res, 400, 'invalid_request', 'code, redirect_uri and code_verifier are required');
     }
-    const key = sha256Hex(code);
-    const record = authorizationCodes.get(key);
-    authorizationCodes.delete(key); // single use, even on failed PKCE
+    const record = consumeAuthorizationCode(code); // single use, even on failed PKCE
     if (!record || record.expiresAt <= nowSec()) {
       return tokenError(res, 400, 'invalid_grant', 'authorization code is invalid or expired');
     }
