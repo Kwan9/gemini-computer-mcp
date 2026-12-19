@@ -50,6 +50,10 @@ const OAUTH_CONFIG_DEFAULTS = {
   // Set a passphrase of at least 12 characters to let the resource owner approve clients
   // that were registered through Dynamic Client Registration.
   approvalPassword: '',
+  // Directories exposed to the read-only workspace tools; empty disables them.
+  workspaceRoots: [],
+  // Default authorization mode: read-only | edit | allow-all. Per-workspace mode overrides it.
+  mode: 'read-only',
 };
 
 function generateOAuthClientCredentials() {
@@ -120,6 +124,28 @@ function normalizeOAuthConfig(raw) {
     errors.push('approvalPassword must be empty (disables browser consent) or 12-256 characters with at least 12 non-whitespace characters');
   }
 
+  if (cfg.workspaceRoots !== undefined && !Array.isArray(cfg.workspaceRoots)) {
+    errors.push('workspaceRoots must be an array of directory paths');
+  }
+  const workspaceRoots = [];
+  if (Array.isArray(cfg.workspaceRoots)) {
+    if (cfg.workspaceRoots.length > 32) errors.push('workspaceRoots must contain at most 32 directories');
+    for (const entry of cfg.workspaceRoots) {
+      const entryPath = typeof entry === 'string' ? entry : entry && typeof entry === 'object' ? entry.path : '';
+      const entryMode = entry && typeof entry === 'object' && entry.mode !== undefined ? entry.mode : undefined;
+      if (typeof entryPath !== 'string' || entryPath.trim() === '' || entryPath.length > 1024
+          || (entryMode !== undefined && !['read-only', 'edit', 'allow-all'].includes(entryMode))) {
+        errors.push('workspaceRoots entries must be path strings or {path, mode} objects with mode read-only, edit or allow-all');
+        break;
+      }
+      workspaceRoots.push(entryMode === undefined ? entryPath.trim() : { path: entryPath.trim(), mode: entryMode });
+    }
+  }
+
+  if (!['read-only', 'edit', 'allow-all'].includes(cfg.mode)) {
+    errors.push('mode must be read-only, edit or allow-all');
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid OAuth config (${OAUTH_CONFIG_FILE}): ${errors.join('; ')}`);
   }
@@ -133,6 +159,8 @@ function normalizeOAuthConfig(raw) {
     refreshTokenTtlSec,
     dcrEnabled: cfg.dcrEnabled,
     approvalPassword,
+    workspaceRoots,
+    mode: cfg.mode,
   };
 }
 
@@ -223,6 +251,33 @@ export const MAX_OUTPUT_CHARS = positiveIntEnv('GCM_MAX_OUTPUT_CHARS', 120000, {
 export const MAX_TIMEOUT_SEC = positiveIntEnv('GCM_MAX_TIMEOUT_SEC', 600, { min: 1, max: 86400 });
 // Empty means "let wsl.exe use the user's default distribution".
 export const WSL_DEFAULT_DISTRO = process.env.GCM_WSL_DISTRO || '';
+
+/** Authorization mode: read-only (workspace browse only), edit (+ shell tools in edit
+ * workspaces), allow-all (+ agy/dsh delegation). GCM_MODE overrides config mode. */
+export const MCP_MODE = (() => {
+  const mode = process.env.GCM_MODE || INITIAL_OAUTH_CONFIG.mode;
+  if (!['read-only', 'edit', 'allow-all'].includes(mode)) {
+    throw new Error('GCM_MODE must be read-only, edit or allow-all');
+  }
+  return mode;
+})();
+
+/** Directories the workspace tools may list/read, each with its authorization mode.
+ * Config entries are path strings (inherit MCP_MODE) or {path, mode} objects.
+ * GCM_WORKSPACE_ROOTS overrides config: path.delimiter separated, optional "|mode" suffix. */
+export const WORKSPACE_ROOTS = [...new Map(
+  (process.env.GCM_WORKSPACE_ROOTS !== undefined
+    ? process.env.GCM_WORKSPACE_ROOTS.split(path.delimiter).map((s) => s.trim()).filter(Boolean).map((s) => {
+      const sep = s.lastIndexOf('|');
+      const mode = sep > 0 ? s.slice(sep + 1).trim() : '';
+      return ['read-only', 'edit', 'allow-all'].includes(mode)
+        ? { path: s.slice(0, sep).trim(), mode } : { path: s };
+    })
+    : INITIAL_OAUTH_CONFIG.workspaceRoots)
+    .map((entry) => (typeof entry === 'string' ? { path: entry } : entry))
+    .map((entry) => ({ path: path.resolve(entry.path), mode: entry.mode || MCP_MODE }))
+    .map((entry) => [entry.path.toLowerCase(), entry]),
+).values()];
 
 /** Optional allow-list of directories the cwd argument may point to (path.delimiter separated). */
 export const ALLOWED_ROOTS = (process.env.GCM_ALLOWED_ROOTS || '')

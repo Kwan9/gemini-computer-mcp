@@ -14,14 +14,15 @@
     "smoke": "node test/smoke.mjs",
     "smoke:stdio": "node test/stdio-smoke.mjs",
     "smoke:all": "node test/smoke.mjs --all",
-    "test": "node test/config-adjust.mjs && node test/security.mjs && node test/stdio-smoke.mjs",
+    "test": "node test/config-adjust.mjs && node test/security.mjs && node test/workspace.mjs && node test/stdio-smoke.mjs",
     "test:config": "node test/config-adjust.mjs",
     "test:security": "node test/security.mjs",
     "oauth:provision": "node src/oauth-cli.js provision",
     "oauth:token": "node src/oauth-cli.js token",
     "oauth:revoke-all": "node src/oauth-cli.js revoke-all",
     "oauth:smoke": "node test/oauth-smoke.mjs",
-    "oauth:config-path": "node src/oauth-cli.js config-path"
+    "oauth:config-path": "node src/oauth-cli.js config-path",
+    "test:workspace": "node test/workspace.mjs"
   },
   "engines": {
     "node": ">=22"

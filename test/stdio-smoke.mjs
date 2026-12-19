@@ -22,6 +22,7 @@ const transport = new StdioClientTransport({
     GCM_OAUTH_STORE: path.join(tempDir, 'oauth-store.json'),
     GCM_OAUTH_TOKEN_CACHE: path.join(tempDir, 'oauth-token.json'),
     GCM_OAUTH_CREDENTIALS: path.join(tempDir, 'legacy-none.json'),
+    GCM_MODE: 'allow-all',
   },
   stderr: 'pipe',
 });

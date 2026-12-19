@@ -50,7 +50,7 @@ console.log('connected:', JSON.stringify(client.getServerVersion()));
 const listed = await client.listTools();
 const names = listed.tools.map((t) => t.name);
 console.log('tools:', names.join(', '));
-for (const expected of ['pwsh', 'git_bash', 'wsl', 'run_command', 'agy', 'dsh', 'environment_info']) {
+for (const expected of ['workspace_roots', 'workspace_list', 'workspace_read', 'environment_info']) {
   check(names.includes(expected), `tool listed: ${expected}`);
 }
 const rawSchemas = JSON.stringify(listed.tools.map((t) => t.inputSchema));

@@ -1,7 +1,9 @@
 import os from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   BINS, DSH, WSL_DEFAULT_DISTRO, DEFAULT_CWD, ALLOWED_ROOTS,
-  resolveCwd, clampTimeout, MAX_TIMEOUT_SEC,
+  resolveCwd, clampTimeout, MAX_TIMEOUT_SEC, WORKSPACE_ROOTS, MCP_MODE,
 } from './config.js';
 import { runProcess, formatResult } from './runner.js';
 
@@ -132,6 +134,162 @@ async function runDsh(prompt, { cwd, timeoutSec, sessionId }) {
   return { text: formatResult(res, 'dsh'), isError: !res.ok };
 }
 
+// The configured mode is the unified authorization: workspace browsing inside a root needs
+// no per-tool approval, so these are honestly marked read-only.
+const WORKSPACE_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const WORKSPACE_SKIP_DIRS = new Set(['.git', 'node_modules']);
+const SENSITIVE_BASENAME = /^(\.env(\..*)?|oauth-store\.json|oauth-token\.json|oauth-credentials\.json|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*\.(pem|key|pfx|p12|keystore)|credentials.*\.json|.*secret.*)$/i;
+
+function workspaceRoots() {
+  return WORKSPACE_ROOTS.map((entry, index) => {
+    let real = entry.path;
+    let exists = false;
+    try { real = fs.realpathSync(entry.path); exists = fs.statSync(real).isDirectory(); } catch { /* reported below */ }
+    return { index, name: path.basename(real) || real, path: entry.path, mode: entry.mode, real, exists };
+  });
+}
+
+const MODE_RANK = { 'read-only': 0, edit: 1, 'allow-all': 2 };
+
+// Unified authorization check for mutating/delegating tools: the mode of the workspace
+// containing cwd governs; outside every workspace the global mode governs. This is an
+// authorization boundary, not a sandbox: shell commands can still use absolute paths.
+function assertModeAllows(cwd, required, toolName) {
+  const resolved = (() => { try { return fs.realpathSync(cwd); } catch { return cwd; } })();
+  const owner = workspaceRoots()
+    .filter((r) => r.exists && (resolved.toLowerCase() === r.real.toLowerCase()
+      || resolved.toLowerCase().startsWith(r.real.toLowerCase() + path.sep)))
+    .sort((a, b) => b.real.length - a.real.length)[0];
+  const effective = owner ? owner.mode : MCP_MODE;
+  if (MODE_RANK[effective] < MODE_RANK[required]) {
+    throw new Error(`${toolName} requires mode "${required}" but ${owner ? `workspace "${owner.name}"` : 'the global setting'} is "${effective}"; change the workspace mode in config and restart`);
+  }
+}
+
+function selectWorkspace(selector, inputPath) {
+  const roots = workspaceRoots();
+  if (roots.length === 0) {
+    throw new Error('no workspace roots configured; set workspaceRoots in config/oauth/config.json or GCM_WORKSPACE_ROOTS, then restart the server');
+  }
+  if (selector !== undefined && selector.trim() !== '') {
+    const wanted = selector.trim();
+    const byIndex = /^\d+$/.test(wanted) ? roots[Number(wanted)] : undefined;
+    const found = byIndex || roots.find((r) => r.name.toLowerCase() === wanted.toLowerCase()
+      || r.path.toLowerCase() === path.resolve(wanted).toLowerCase()
+      || r.real.toLowerCase() === path.resolve(wanted).toLowerCase());
+    if (!found) throw new Error(`unknown workspace "${wanted}"; call workspace_roots to list configured roots`);
+    return found;
+  }
+  if (inputPath && path.isAbsolute(inputPath)) {
+    const resolved = path.resolve(inputPath).toLowerCase();
+    const found = roots.find((r) => resolved === r.real.toLowerCase()
+      || resolved.startsWith(r.real.toLowerCase() + path.sep));
+    if (found) return found;
+  }
+  return roots[0];
+}
+
+// Resolve a user-supplied path and prove the real target stays inside the workspace root,
+// which also blocks symlink/junction escapes.
+function resolveWorkspacePath(root, inputPath) {
+  if (!root.exists) throw new Error(`workspace root does not exist or is not a directory: ${root.path}`);
+  const candidate = path.resolve(root.real, inputPath && inputPath.trim() ? inputPath.trim() : '.');
+  let real;
+  try { real = fs.realpathSync(candidate); } catch { throw new Error(`path does not exist: ${inputPath || '.'}`); }
+  const rel = path.relative(root.real, real);
+  const inside = rel === '' || (rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+  if (!inside) throw new Error(`path is outside workspace root ${root.path}: ${inputPath}`);
+  return { real, rel: rel === '' ? '.' : rel };
+}
+
+function assertNotSensitive(rel) {
+  const parts = rel.split(path.sep);
+  const normalized = parts.join('/').toLowerCase();
+  if (parts.some((part) => part.toLowerCase() === '.git')
+      || normalized.endsWith('config/oauth/config.json')
+      || SENSITIVE_BASENAME.test(parts[parts.length - 1] || '')) {
+    throw new Error(`refusing to read sensitive file: ${rel}`);
+  }
+}
+
+function clampInt(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(min, Math.round(n)), max);
+}
+
+function workspaceRootsTool() {
+  const roots = workspaceRoots();
+  if (roots.length === 0) {
+    return { text: 'No workspace roots configured. Set "workspaceRoots" in config/oauth/config.json (or GCM_WORKSPACE_ROOTS) and restart the server.', isError: false };
+  }
+  const lines = roots.map((r) => `[${r.index}] ${r.name}  ${r.path}  mode=${r.mode}${r.exists ? '' : '  (MISSING)'}`);
+  return { text: ['Configured workspace roots (use the name or index as "workspace"):', ...lines].join('\n'), isError: false };
+}
+
+function workspaceList(args) {
+  const inputPath = optionalString(args, 'path');
+  const root = selectWorkspace(optionalString(args, 'workspace'), inputPath);
+  const { real, rel } = resolveWorkspacePath(root, inputPath);
+  if (!fs.statSync(real).isDirectory()) throw new Error(`not a directory: ${rel} (use workspace_read for files)`);
+  const recursive = args.recursive === true;
+  const maxDepth = recursive ? clampInt(args.max_depth, 3, 1, 5) : 1;
+  const maxEntries = clampInt(args.max_entries, 200, 1, 1000);
+  const lines = [];
+  let truncated = false;
+  const walk = (dir, dirRel, depth) => {
+    const entries = fs.readdirSync(dir, { withFileTypes: true })
+      .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      if (lines.length >= maxEntries) { truncated = true; return; }
+      const entryRel = dirRel === '.' ? entry.name : path.join(dirRel, entry.name);
+      let stat = null;
+      try { stat = fs.lstatSync(path.join(dir, entry.name)); } catch { /* dangling link */ }
+      const kind = entry.isSymbolicLink() ? 'l' : entry.isDirectory() ? 'd' : 'f';
+      const size = kind === 'f' && stat ? ` ${stat.size}` : '';
+      const mtime = stat ? ` ${stat.mtime.toISOString().slice(0, 10)}` : '';
+      lines.push(`${kind} ${entryRel}${kind === 'd' ? path.sep : ''}${size}${mtime}`);
+      if (recursive && depth < maxDepth && entry.isDirectory() && !entry.isSymbolicLink()
+          && !WORKSPACE_SKIP_DIRS.has(entry.name.toLowerCase())) {
+        walk(path.join(dir, entry.name), entryRel, depth + 1);
+        if (truncated) return;
+      }
+    }
+  };
+  walk(real, rel, 1);
+  const header = `workspace: ${root.name} (${root.path}, mode=${root.mode})\npath: ${rel}${recursive ? ` (recursive, depth ${maxDepth}, .git/node_modules skipped)` : ''}`;
+  return { text: [header, ...lines, ...(truncated ? [`... truncated at ${maxEntries} entries; narrow the path or raise max_entries`] : [])].join('\n'), isError: false };
+}
+
+function workspaceRead(args) {
+  const inputPath = requireString(args, 'path');
+  const root = selectWorkspace(optionalString(args, 'workspace'), inputPath);
+  const { real, rel } = resolveWorkspacePath(root, inputPath);
+  assertNotSensitive(rel);
+  const stat = fs.statSync(real);
+  if (!stat.isFile()) throw new Error(`not a file: ${rel} (use workspace_list for directories)`);
+  if (stat.size > 2_000_000) throw new Error(`file is ${stat.size} bytes; workspace_read is limited to 2 MB text files`);
+  const buffer = fs.readFileSync(real);
+  if (buffer.subarray(0, 8192).includes(0)) throw new Error(`binary file not supported: ${rel}`);
+  const allLines = buffer.toString('utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
+  const startLine = clampInt(args.start_line, 1, 1, Math.max(1, allLines.length));
+  const maxLines = clampInt(args.max_lines, 400, 1, 2000);
+  const maxChars = clampInt(args.max_chars, 60000, 1000, 120000);
+  let body = allLines.slice(startLine - 1, startLine - 1 + maxLines)
+    .map((line, i) => `${startLine + i}: ${line}`).join('\n');
+  let note = '';
+  if (body.length > maxChars) { body = body.slice(0, maxChars); note = `\n... truncated at ${maxChars} chars; continue with start_line`; }
+  const endLine = Math.min(allLines.length, startLine + maxLines - 1);
+  const header = `workspace: ${root.name} (${root.path}, mode=${root.mode})\nfile: ${rel} (${stat.size} bytes, lines ${startLine}-${endLine} of ${allLines.length})`;
+  return { text: `${header}\n${body}${note}`, isError: false };
+}
+
 function envInfo() {
   const lines = [
     `server: gemini-computer-mcp (stdio + Streamable HTTP)`,
@@ -140,6 +298,8 @@ function envInfo() {
     `node: ${process.version}`,
     `default_cwd: ${DEFAULT_CWD}`,
     `allowed_roots: ${ALLOWED_ROOTS.length ? ALLOWED_ROOTS.join('; ') : '(unrestricted)'}`,
+    `mode: ${MCP_MODE}`,
+    `workspace_roots: ${WORKSPACE_ROOTS.length ? WORKSPACE_ROOTS.map((r) => `${r.path} [${r.mode}]`).join('; ') : '(none configured)'}`,
     `max_timeout_sec: ${MAX_TIMEOUT_SEC}`,
     `wsl_default_distro: ${WSL_DEFAULT_DISTRO || '(system default)'}`,
     '',
@@ -171,6 +331,7 @@ function shellTools(executor) {
       async run(args) {
         const command = requireString(args, 'command');
         const cwd = resolveCwd(optionalString(args, 'cwd'));
+        assertModeAllows(cwd, 'edit', 'shell tools');
         return executor('pwsh', command, { cwd, timeoutSec: clampTimeout(args.timeout_sec, 60) });
       },
     },
@@ -188,6 +349,7 @@ function shellTools(executor) {
       async run(args) {
         const command = requireString(args, 'command');
         const cwd = resolveCwd(optionalString(args, 'cwd'));
+        assertModeAllows(cwd, 'edit', 'shell tools');
         return executor('gitbash', command, { cwd, timeoutSec: clampTimeout(args.timeout_sec, 60) });
       },
     },
@@ -209,6 +371,7 @@ function shellTools(executor) {
       async run(args) {
         const command = requireString(args, 'command');
         const cwd = resolveCwd(optionalString(args, 'cwd'));
+        assertModeAllows(cwd, 'edit', 'shell tools');
         return executor('wsl', command, {
           cwd, distro: optionalString(args, 'distro'), timeoutSec: clampTimeout(args.timeout_sec, 60),
         });
@@ -234,6 +397,7 @@ function shellTools(executor) {
         const shell = requireString(args, 'shell');
         const command = requireString(args, 'command');
         const cwd = resolveCwd(optionalString(args, 'cwd'));
+        assertModeAllows(cwd, 'edit', 'shell tools');
         if (!['pwsh', 'gitbash', 'wsl'].includes(shell)) throw new Error('"shell" must be one of pwsh, gitbash, wsl');
         return executor(shell, command, {
           cwd, distro: optionalString(args, 'distro'), timeoutSec: clampTimeout(args.timeout_sec, 60),
@@ -243,7 +407,7 @@ function shellTools(executor) {
   ];
 }
 
-export const TOOLS = [
+const ALL_TOOLS = [
   ...shellTools(async (shell, command, opts) => {
     if (shell === 'pwsh') return runPwsh(command, opts);
     if (shell === 'gitbash') return runGitBash(command, opts);
@@ -269,6 +433,7 @@ export const TOOLS = [
     async run(args) {
       const prompt = requireString(args, 'prompt');
       const cwd = resolveCwd(optionalString(args, 'cwd'));
+      assertModeAllows(cwd, 'allow-all', 'agy');
       return runAgy(prompt, {
         cwd,
         timeoutSec: clampTimeout(args.timeout_sec, 300, 1800),
@@ -295,12 +460,59 @@ export const TOOLS = [
     async run(args) {
       const prompt = requireString(args, 'prompt');
       const cwd = resolveCwd(optionalString(args, 'cwd'));
+      assertModeAllows(cwd, 'allow-all', 'dsh');
       return runDsh(prompt, {
         cwd,
         timeoutSec: clampTimeout(args.timeout_sec, 300, 1800),
         sessionId: optionalString(args, 'session_id'),
       });
     },
+  },
+  {
+    name: 'workspace_roots',
+    title: 'List configured workspace roots',
+    description:
+      'List the code/workspace folders configured on this machine (workspaceRoots in config, or GCM_WORKSPACE_ROOTS). Call this first when the user refers to a project folder, then use workspace_list/workspace_read with the workspace name. Authorized by the configured workspace mode; no per-tool approval.',
+    inputSchema: { type: 'object', properties: {} },
+    annotations: WORKSPACE_ANNOTATIONS,
+    async run() { return workspaceRootsTool(); },
+  },
+  {
+    name: 'workspace_list',
+    title: 'List files in a workspace folder',
+    description:
+      'List a directory inside a configured workspace root (like browsing an @folder attachment). Path is relative to the workspace root; paths escaping the root (including via symlink/junction) are rejected. Recursive listing skips .git and node_modules. Authorized by the configured workspace mode; no per-tool approval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: 'Workspace name or index from workspace_roots. Defaults to the first root, or the root containing an absolute path.' },
+        path: { type: 'string', description: 'Directory path relative to the workspace root (default ".").' },
+        recursive: { type: 'boolean', description: 'Recurse into subdirectories (default false).' },
+        max_depth: { type: 'integer', description: 'Recursive depth 1-5 (default 3).' },
+        max_entries: { type: 'integer', description: 'Maximum entries returned, 1-1000 (default 200).' },
+      },
+    },
+    annotations: WORKSPACE_ANNOTATIONS,
+    async run(args) { return workspaceList(args); },
+  },
+  {
+    name: 'workspace_read',
+    title: 'Read a text file in a workspace folder',
+    description:
+      'Read a UTF-8 text file inside a configured workspace root with line numbers. Path is relative to the workspace root; escaping the root and sensitive files (.env, keys, OAuth config/store) are rejected. Binary files and files over 2 MB are not supported. Authorized by the configured workspace mode; no per-tool approval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace: { type: 'string', description: 'Workspace name or index from workspace_roots. Defaults to the first root, or the root containing an absolute path.' },
+        path: { type: 'string', description: 'File path relative to the workspace root.' },
+        start_line: { type: 'integer', description: 'First line to return, 1-based (default 1).' },
+        max_lines: { type: 'integer', description: 'Maximum lines returned, 1-2000 (default 400).' },
+        max_chars: { type: 'integer', description: 'Maximum characters returned, 1000-120000 (default 60000).' },
+      },
+      required: ['path'],
+    },
+    annotations: WORKSPACE_ANNOTATIONS,
+    async run(args) { return workspaceRead(args); },
   },
   {
     name: 'environment_info',
@@ -314,4 +526,12 @@ export const TOOLS = [
   },
 ];
 
+// Hide tools no configured mode can authorize; call-time assertModeAllows still enforces
+// the per-workspace boundary for tools that are listed.
+const maxModeRank = Math.max(MODE_RANK[MCP_MODE], ...WORKSPACE_ROOTS.map((r) => MODE_RANK[r.mode]));
+export const TOOLS = ALL_TOOLS.filter((tool) => {
+  if (['pwsh', 'git_bash', 'wsl', 'run_command'].includes(tool.name)) return maxModeRank >= MODE_RANK.edit;
+  if (['agy', 'dsh'].includes(tool.name)) return maxModeRank >= MODE_RANK['allow-all'];
+  return true;
+});
 export const TOOL_INDEX = new Map(TOOLS.map((t) => [t.name, t]));

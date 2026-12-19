@@ -153,7 +153,7 @@ let ccToken;
 
   const client = await mcpClient(ccToken);
   const listed = await client.listTools();
-  ok(listed.tools.length === 7 && listed.tools.some((t) => t.name === 'pwsh'), 'client_credentials token can list the 7 MCP tools');
+  ok(listed.tools.some((t) => t.name === 'workspace_roots'), 'client_credentials token can list MCP tools (mode-dependent)');
   const info = await client.callTool({ name: 'environment_info', arguments: {} });
   ok(!info.isError && info.content[0].text.includes('gemini-computer-mcp'), 'client_credentials token can call tools');
   await client.close();

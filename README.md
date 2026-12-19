@@ -2,7 +2,7 @@
 
 > 透過 [Model Context Protocol (MCP)](https://modelcontextprotocol.io) 把本機 Windows 電腦的工具提供給 MCP 客戶端；HTTP 傳輸以 **OAuth 2.1** 保護，設定與密鑰全部外部化，不寫死在原始碼中。
 
-本伺服器把 **PowerShell 7（`pwsh`）、Git Bash、WSL、Antigravity CLI（`agy`）、DeepSeek Harness（`dsh`）** 包裝成 MCP 工具，讓網頁版 Gemini（透過瀏覽器橋接或原生 Connected Apps）或其他 MCP 客戶端能操作這台電腦。
+本伺服器把 **PowerShell 7（`pwsh`）、Git Bash、WSL、Antigravity CLI（`agy`）、DeepSeek Harness（`dsh`）**，以及唯讀的 **workspace 資料夾瀏覽工具（`workspace_roots`／`workspace_list`／`workspace_read`）** 包裝成 MCP 工具，讓網頁版 Gemini（透過瀏覽器橋接或原生 Connected Apps）或其他 MCP 客戶端能操作這台電腦。
 
 > ⚠️ 本專案提供的是**真實的本機指令執行能力**，不是沙箱。使用前請閱讀「安全性」章節。
 
@@ -10,7 +10,9 @@
 
 ## 功能特點
 
-- 7 個 MCP 工具：`pwsh`、`git_bash`、`wsl`、`run_command`、`agy`、`dsh`、`environment_info`。
+- 10 個 MCP 工具：`pwsh`、`git_bash`、`wsl`、`run_command`、`agy`、`dsh`、`workspace_roots`、`workspace_list`、`workspace_read`、`environment_info`。
+- Workspace 資料夾：預先設定 `workspaceRoots` 後，客戶端可用類似 `@folder` 的方式瀏覽／讀取該資料夾（見「MCP 工具」）；路徑不可跳出 root，敏感檔拒讀。
+- 統一授權模式：全域 `mode` 或每個 workspace 的 `mode`（`read-only` 預設／`edit`／`allow-all`）一次授權該範圍內的工具，不需逐工具核准；危險操作仍由客戶端依 annotations 提示確認。
 - 兩種傳輸：**stdio**（本機子行程）與 **Streamable HTTP**（`POST /mcp`）。
 - **OAuth 2.1**：同時實作 Resource Server 與 Authorization Server。
   - Protected Resource Metadata（RFC 9728）與 Authorization Server Metadata（RFC 8414）
@@ -35,7 +37,7 @@ gemini-computer-mcp
   ├─ server.js         MCP Server + Express
   ├─ oauth.js          OAuth 2.1 AS/RS（metadata、DCR、authorize/token、revoke/introspect）
   ├─ oauth-store.js    clients 與 access/refresh tokens（只存 hash）
-  ├─ tools.js          7 個 MCP 工具定義與 JSON Schema
+  ├─ tools.js          10 個 MCP 工具定義與 JSON Schema
   ├─ runner.js         spawn、逾時、輸出上限、稽核
   └─ config/oauth/config.json   Client ID / Secret / approvalPassword / TTL / Public URL（gitignored）
 
@@ -101,6 +103,8 @@ notepad config\oauth\config.json
 | `accessTokenTtlSec` | integer | `3600` | Access token 有效秒數（60–31536000） |
 | `refreshTokenTtlSec` | integer | `2592000` | Refresh token 有效秒數（300–31536000） |
 | `dcrEnabled` | boolean | `true` | 是否開啟 `POST /register` 動態用戶端註冊 |
+| `mode` | string | `read-only` | 全域預設授權模式：`read-only`／`edit`／`allow-all`（見下方模式表）；workspace 未指定 `mode`、以及 `cwd` 不在任何 workspace 內時適用。可用 `GCM_MODE` 覆寫，修改後重啟 |
+| `workspaceRoots` | (string \| object)[] | `[]`（停用 workspace 工具） | 資料夾陣列（最多 32 個）：路徑字串（繼承全域 `mode`）或 `{"path": "D:\\code\\my-project", "mode": "edit"}` 按 workspace 指定模式；修改後重啟。可用 `GCM_WORKSPACE_ROOTS` 覆寫（`;` 分隔，可加 `\|mode` 後綴） |
 | `approvalPassword` | string | `""`（停用瀏覽器同意） | 資源擁有者核准動態用戶端用的密碼；空白表示停用 Authorization Code 同意流程；非空白須 12–256 字元且至少 12 個非空白字元。可用 `GCM_APPROVAL_PASSWORD` 覆寫，不在日誌或同意頁顯示 |
 
 範例（與 `config/oauth/config.example.json` 一致；`clientId` / `clientSecret` 留空會自動產生隨機值，`approvalPassword` 留空表示停用瀏覽器同意。要啟用瀏覽器同意請自行填入長期密碼短語，**不要把填好的檔案提交到版本控制**）：
@@ -115,14 +119,16 @@ notepad config\oauth\config.json
   "accessTokenTtlSec": 3600,
   "refreshTokenTtlSec": 2592000,
   "dcrEnabled": true,
-  "approvalPassword": ""
+  "approvalPassword": "",
+  "mode": "read-only",
+  "workspaceRoots": []
 }
 ```
 
 套用方式：
 
 - 修改 `clientId` / `clientSecret` / `clientName` / `scope` 後：**重啟伺服器**，或執行 `npm run oauth:provision` 立即同步到 OAuth store（不必重啟，`/oauth/token` 下一次請求就生效）。憑證或設定變更會**立即撤銷**該 provisioned client 先前發出的所有 access/refresh token。
-- 修改 `publicUrl` / TTL / `dcrEnabled` / `approvalPassword` 後：**重啟伺服器**。
+- 修改 `publicUrl` / TTL / `dcrEnabled` / `approvalPassword` / `mode` / `workspaceRoots` 後：**重啟伺服器**。
 - 輪替憑證：`npm run oauth:provision -- --force`（或 `node src/oauth-cli.js provision --force`），會在 `config/oauth/config.json` 產生新的 `clientId` + `clientSecret`，更新 store，並移除舊的 provisioned client。
 - 設定檔格式錯誤或欄位不合法時，伺服器會**明確報錯**（列出有問題的欄位），不會默默沿用預設值。
 - 檔案路徑可用 `GCM_OAUTH_CONFIG` 覆寫；token 快取路徑可用 `GCM_OAUTH_TOKEN_CACHE` 覆寫。
@@ -144,6 +150,8 @@ notepad config\oauth\config.json
 | `GCM_OAUTH_CREDENTIALS` | `oauth-credentials.json` | v0.2 legacy 憑證檔路徑（僅用於首次升級遷移） |
 | `GCM_DEFAULT_CWD` | 專案根目錄 | 工具預設工作目錄 |
 | `GCM_ALLOWED_ROOTS` | 未設（不限） | 以 `;` 分隔允許的 `cwd` 根目錄 |
+| `GCM_WORKSPACE_ROOTS` | 讀 config 的 `workspaceRoots` | 以 `;` 分隔的 workspace 資料夾，可加 `\|read-only`／`\|edit`／`\|allow-all` 後綴；優先於 config，設空字串停用 workspace 工具 |
+| `GCM_MODE` | 讀 config 的 `mode`（預設 `read-only`） | 全域授權模式覆寫 |
 | `GCM_MAX_OUTPUT_CHARS` | `120000` | stdout/stderr 各自上限 |
 | `GCM_MAX_TIMEOUT_SEC` | `600` | shell 工具逾時上限（秒） |
 | `GCM_PWSH` | 自動尋找 `pwsh.exe` | PowerShell 7 執行檔路徑 |
@@ -281,7 +289,37 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 | `run_command` | 通用 shell selector：`pwsh` / `gitbash` / `wsl` | 60s / 600s |
 | `agy` | 以 `agy.exe -p <prompt> --output-format text` 非互動模式委派任務；可選 `skip_permissions` | 300s / 1800s |
 | `dsh` | 以 DeepSeek Harness headless（`--approval-policy never`，非互動自動執行）執行單一任務；prompt 經 stdin 傳入 | 300s / 1800s |
-| `environment_info` | 唯讀：回傳 OS、Node 版本、預設 cwd、允許根目錄、各工具執行檔的路徑或偵測結果 | 即時 |
+| `workspace_roots` | 列出已設定的 workspace 資料夾（名稱／索引／路徑） | 即時 |
+| `workspace_list` | 列出 workspace 內目錄（可遞迴，跳過 `.git`／`node_modules`，上限 1000 項） | 即時 |
+| `workspace_read` | 以行號讀取 workspace 內 UTF-8 文字檔（可指定起始行／行數／字元上限） | 即時 |
+| `environment_info` | 唯讀：回傳 OS、Node 版本、預設 cwd、允許根目錄、workspace roots、各工具執行檔的路徑或偵測結果 | 即時 |
+
+### Workspace 資料夾用法（類似 `@folder`）
+
+1. 在 `config/oauth/config.json` 設定 `"workspaceRoots": ["D:\\code\\my-project"]`（或環境變數 `GCM_WORKSPACE_ROOTS`，多個以 `;` 分隔），重啟伺服器。
+2. 在 Gemini 直接說「用 workspace 工具看 my-project 資料夾」即可，不需教學：模型會先呼叫 `workspace_roots`，再以相對路徑 `workspace_list`／`workspace_read` 瀏覽。也可以指明檔案，例如「讀 my-project 的 `src\\main.js`」。
+3. 授權以模式統一決定，不逐工具詢問：設定好 workspace 的 `mode` 即代表授權該模式內的工具。
+
+#### 授權模式（全域 `mode`，或每個 workspace 的 `mode`）
+
+| 模式 | 授權範圍 |
+|---|---|
+| `read-only`（預設） | `workspace_roots`／`workspace_list`／`workspace_read`／`environment_info`；shell 與委派工具不列出、不可呼叫 |
+| `edit` | 上列 + `pwsh`／`git_bash`／`wsl`／`run_command`，但 `cwd` 必須位於 `edit`（或更高）workspace 內；在 `read-only` workspace 內呼叫 shell 會被拒 |
+| `allow-all` | 上列 + `agy`／`dsh` 委派（同樣以 `cwd` 所屬 workspace 模式判定） |
+
+- `cwd` 不在任何 workspace 內時，以全域 `mode` 判定；全域預設 `read-only`，即未設定 workspace 的資料夾不能執行 shell。
+- 模式是授權邊界、不是沙箱：`edit` 的 shell 指令仍可用絕對路徑存取使用者帳號可及的其他檔案。危險操作保護靠三層：模式邊界、shell 工具的 `destructiveHint`（客戶端可據此彈出確認）、以及 OAuth 同意。刪除／覆寫等不可逆操作仍應由使用者確認，模型指示中已明示。
+- 範例：`"workspaceRoots": [{"path": "D:\\code\\my-project", "mode": "edit"}, {"path": "D:\\docs", "mode": "read-only"}]`，全域 `"mode": "read-only"`。
+
+不適用／限制：
+
+- Gemini 網頁版沒有真正的 `@folder` 檔案選擇器 UI；資料夾必須預先寫入設定，不能在對話中即時附加任意資料夾。
+- Workspace 工具唯讀：不能寫入／編輯／刪除，也沒有全文搜尋（grep）功能；搜尋與修改請用 `pwsh`／`git_bash`（受其自身核准與 `GCM_ALLOWED_ROOTS` 規範）。
+- 路徑必須留在 root 內：`..`、root 外絕對路徑、以及指向 root 外的 symlink／junction 都會被拒。
+- 敏感檔拒讀：`.env*`、私鑰（`*.pem`／`*.key`／`id_rsa` 等）、`config/oauth/config.json`、OAuth store／token 檔、`.git` 內容。
+- 只支援 UTF-8 文字檔，單檔上限 2 MB，單次回傳預設 400 行／60,000 字元（可調，上限 2,000 行／120,000 字元）；二進位檔不支援。
+- 模式內不逐工具核准；客戶端是否對 `destructiveHint` 工具彈出確認取決於客戶端實作，伺服器本身不另行彈出核准視窗。
 
 - 回應包含 `status=OK|FAILED|TIMED OUT|SPAWN ERROR`、`exit_code`、`duration_ms`、`stdout`、`stderr`。
 - 非零 exit、逾時或 spawn 失敗會令 MCP 結果 `isError: true`，但仍回傳已擷取的 stdout/stderr 供判斷（受輸出上限截斷）。
@@ -294,7 +332,8 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 ## 測試
 
 ```powershell
-npm test                # 隔離測試（需要 PowerShell 7）：設定檔驗證 + OAuth 安全回歸 + stdio smoke
+npm test                # 隔離測試（需要 PowerShell 7）：設定檔驗證 + OAuth 安全回歸 + workspace + stdio smoke
+npm run test:workspace  # workspace roots/list/read 與跳出 root／敏感檔拒讀
 npm run test:config     # 驗證 Client ID/Secret/approvalPassword 由 config/oauth/config.json 控制
 npm run test:security   # OAuth 安全回歸：同意密碼、DCR、輪替撤銷、store 損壞、子行程環境
 npm run oauth:smoke     # OAuth 2.1 端到端（需先啟動 HTTP 伺服器，且已設 approvalPassword）
@@ -307,6 +346,7 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 - `test/security.mjs`：自行以隨機 loopback 埠與暫存 config/store 啟動伺服器，驗證 DCR 不可申請 `client_credentials`、無/錯/正確核准密碼的授權結果、未設核准密碼時 fail-closed、`provision --force` 與 `revoke-all` 立即撤銷舊 token、OAuth store 損壞時回 500 且不覆寫檔案、`BASE_CHILD_ENV` 實際傳入子行程。`test:security` 需要 PowerShell 7。
 - `test/oauth-smoke.mjs`（對執行中的伺服器）：metadata、401 challenge、DCR（public/confidential）、PKCE 錯誤與授權碼重放、refresh 輪替與重放、撤銷、introspection、`client_credentials`、舊靜態 token 拒絕等；同意流程需要伺服器與測試端使用同一個已設定的核准密碼。
 - `test/smoke.mjs`（對執行中的伺服器）：以 `config/oauth/config.json` 的用戶端向 `/oauth/token` 取得 token，再透過官方 MCP SDK 呼叫工具；對缺少的可選工具（`git_bash`、`wsl`）會略過，PowerShell 7 存在時測試非零 exit 與逾時。
+- `test/workspace.mjs`：以暫存 workspace root spawn stdio 伺服器，驗證 `workspace_roots`／`workspace_list`／`workspace_read`，以及 `../`、root 外絕對路徑與 `.env` 被拒。
 - `test/stdio-smoke.mjs`：以暫存 `GCM_OAUTH_CONFIG` spawn `node src/server.js --stdio`，驗證工具清單、`environment_info` 與 `pwsh` 呼叫；不要求安裝 `agy` 或 `dsh`，也不碰真實設定檔。
 
 ---
@@ -319,6 +359,7 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 - **隧道**：只有需要使用原生雲端 Custom app 時才開 HTTPS 隧道；用完關閉。伺服器預設只綁 `127.0.0.1`。HTTPS 由隧道終結時，`publicUrl` 必須是 `https://...`；`GCM_PUBLIC_URL` 優先於 config。
 - **密鑰**：`config/oauth/config.json`、`oauth-token.json` 與 `oauth-store.json` 皆為本機檔案（gitignored）。`oauth-store.json` 只存 secret 的 scrypt hash 與 token 的 SHA-256 hash；但 `config.json`（含 `clientSecret` 與 `approvalPassword`）與 `oauth-token.json` 含明文密鑰/access token。POSIX 下以 `0600` 建立；Windows 的 `mode` 不 enforce POSIX 權限，請自行以 NTFS ACL 限制使用者目錄存取。外洩時立即用 `provision --force` 輪替（會撤銷舊 token）並重新取得 token；核准密碼外洩時立即更換 `approvalPassword` 並重啟，再執行 `npm run oauth:revoke-all` 撤銷所有既有 token（更換密碼本身不會使已簽發 token 失效）。
 - **Token**：access token 短效（預設 1 小時）；提供 `/oauth/revoke` 撤銷。`provision --force` 或同步變更 provisioned client 設定會立即撤銷其所有既有 access/refresh token。舊版 `.gcm-token` 靜態 Bearer 自 v0.2.0 起不再接受。
+- **Workspace 邊界與模式**：預設 `read-only`。`edit`／`allow-all` 只以 `cwd` 所屬 workspace 判定，shell 指令本身仍可在使用者權限下以絕對路徑存取其他檔案，不是沙箱（`GCM_ALLOWED_ROOTS` 可再限制 `cwd`）。不要把含密鑰的資料夾設為 root；敏感檔拒讀只是第二道防線。
 - **稽核**：工具呼叫寫入 `logs/audit.jsonl`（含指令前 300 字），可作為追查依據，也可能含敏感資訊。
 - **遠端延遲**：經網頁版 MCP 呼叫可能受 RPC 約 60 秒逾時限制；長時間任務建議由本機 stdio 客戶端呼叫，或自行把命令改為背景工作。
 

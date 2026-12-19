@@ -65,6 +65,7 @@ async function startServer(dir, approvalPassword) {
     GCM_OAUTH_TOKEN_CACHE: path.join(dir, 'oauth-token.json'),
     GCM_OAUTH_CREDENTIALS: path.join(dir, 'legacy-none.json'),
     GCM_MAX_TIMEOUT_SEC: '60',
+    GCM_MODE: 'allow-all',
   });
   const proc = spawn(process.execPath, ['src/server.js', '--http'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';

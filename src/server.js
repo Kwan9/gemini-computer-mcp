@@ -6,7 +6,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { ListToolsRequestSchema, CallToolRequestSchema, McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
 import {
   SERVER_NAME, SERVER_VERSION, HOST, PORT, MCP_PATH, DEFAULT_PUBLIC_URL,
-  OAUTH_CONFIG_FILE, OAUTH_TOKEN_CACHE_FILE, OAUTH_STORE_FILE, OAUTH_ACCESS_TOKEN_TTL_SEC, OAUTH_SCOPES,
+  OAUTH_CONFIG_FILE, OAUTH_TOKEN_CACHE_FILE, OAUTH_STORE_FILE, OAUTH_ACCESS_TOKEN_TTL_SEC, OAUTH_SCOPES, MCP_MODE,
 } from './config.js';
 import { TOOLS, TOOL_INDEX } from './tools.js';
 import { registerOAuthRoutes, requireOAuth } from './oauth.js';
@@ -14,7 +14,9 @@ import { ensureProvisionedClient } from './oauth-store.js';
 
 const INSTRUCTIONS = [
   'This server exposes the local Windows machine of the user.',
-  'Tools: pwsh (PowerShell 7 only), git_bash (Git for Windows MSYS2 bash), wsl (Linux bash inside WSL, default WSL distribution), run_command (shell selector), agy (Antigravity CLI print mode), dsh (DeepSeek Harness headless), environment_info.',
+  'Tools: pwsh (PowerShell 7 only), git_bash (Git for Windows MSYS2 bash), wsl (Linux bash inside WSL, default WSL distribution), run_command (shell selector), agy (Antigravity CLI print mode), dsh (DeepSeek Harness headless), workspace_roots/workspace_list/workspace_read (browse configured code folders), environment_info.',
+  'When the user refers to a project/code folder, call workspace_roots first, then workspace_list and workspace_read with paths relative to that root instead of shell commands.',
+  `Authorization mode is unified per workspace (global default: ${MCP_MODE}): read-only = browse only, edit = shell tools with cwd inside that workspace, allow-all = also agy/dsh. Do not ask per-tool approval inside the granted mode; still confirm destructive operations with the user.`,
   'Prefer pwsh for Windows files/processes, git_bash for Unix-style text tools on Windows, wsl for Linux-only tooling.',
   'Always inspect exit_code, stdout and stderr. Commands are real and can modify or delete data, so keep destructive actions intentional and explain them.',
   'Keep individual calls short when connected through a web chat because remote RPC timeouts can be near 60 seconds.',
@@ -91,6 +93,7 @@ function startHttp() {
       transport: 'streamable-http',
       auth: 'oauth2.1',
       scopes: OAUTH_SCOPES,
+      mode: MCP_MODE,
     });
   });
 
@@ -173,7 +176,7 @@ function usage() {
     `OAuth CLI: node src/oauth-cli.js provision [--force] | token`,
     `OAuth client config file: config/oauth/config.json (env GCM_OAUTH_CONFIG overrides path)`,
     `Environment: GCM_PORT, GCM_HOST, GCM_PUBLIC_URL, GCM_OAUTH_ACCESS_TTL, GCM_OAUTH_REFRESH_TTL, GCM_OAUTH_DISABLE_DCR=1,`,
-    `             GCM_OAUTH_STORE, GCM_OAUTH_TOKEN_CACHE, GCM_DEFAULT_CWD, GCM_ALLOWED_ROOTS,`,
+    `             GCM_OAUTH_STORE, GCM_OAUTH_TOKEN_CACHE, GCM_DEFAULT_CWD, GCM_ALLOWED_ROOTS, GCM_WORKSPACE_ROOTS, GCM_MODE,`,
     `             GCM_PWSH, GCM_GIT_BASH, GCM_WSL, GCM_WSL_DISTRO, GCM_AGY, GCM_DSH_EXE, GCM_DSH_CLI`,
   ].join('\n'));
 }

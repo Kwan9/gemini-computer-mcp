@@ -7,5 +7,7 @@
   "accessTokenTtlSec": 3600,
   "refreshTokenTtlSec": 2592000,
   "dcrEnabled": true,
-  "approvalPassword": ""
+  "approvalPassword": "",
+  "workspaceRoots": [],
+  "mode": "read-only"
 }
