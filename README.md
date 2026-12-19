@@ -11,7 +11,7 @@
 ## 功能特點
 
 - 10 個 MCP 工具：`pwsh`、`git_bash`、`wsl`、`run_command`、`agy`、`dsh`、`workspace_roots`、`workspace_list`、`workspace_read`、`environment_info`。
-- Workspace 資料夾：預先設定 `workspaceRoots` 後，客戶端可用類似 `@folder` 的方式瀏覽／讀取該資料夾（見「MCP 工具」）；路徑不可跳出 root，敏感檔拒讀。
+- Workspace 資料夾：不預設任何資料夾；使用者在自己的本機設定中填寫 `workspaceRoots` 後，客戶端可用類似 `@folder` 的方式瀏覽／讀取該資料夾（見「MCP 工具」）；路徑不可跳出 root，敏感檔拒讀。
 - 統一授權模式：全域 `mode` 或每個 workspace 的 `mode`（`read-only` 預設／`edit`／`allow-all`）一次授權該範圍內的工具，不需逐工具核准；危險操作仍由客戶端依 annotations 提示確認。
 - 兩種傳輸：**stdio**（本機子行程）與 **Streamable HTTP**（`POST /mcp`）。
 - **OAuth 2.1**：同時實作 Resource Server 與 Authorization Server。
@@ -104,7 +104,7 @@ notepad config\oauth\config.json
 | `refreshTokenTtlSec` | integer | `2592000` | Refresh token 有效秒數（300–31536000） |
 | `dcrEnabled` | boolean | `true` | 是否開啟 `POST /register` 動態用戶端註冊 |
 | `mode` | string | `read-only` | 全域預設授權模式：`read-only`／`edit`／`allow-all`（見下方模式表）；workspace 未指定 `mode`、以及 `cwd` 不在任何 workspace 內時適用。可用 `GCM_MODE` 覆寫，修改後重啟 |
-| `workspaceRoots` | (string \| object)[] | `[]`（停用 workspace 工具） | 資料夾陣列（最多 32 個）：路徑字串（繼承全域 `mode`）或 `{"path": "D:\\code\\my-project", "mode": "edit"}` 按 workspace 指定模式；修改後重啟。可用 `GCM_WORKSPACE_ROOTS` 覆寫（`;` 分隔，可加 `\|mode` 後綴） |
+| `workspaceRoots` | (string \| object)[] | `[]`（停用 workspace 工具） | 資料夾陣列（最多 32 個）：路徑字串（繼承全域 `mode`）或 `{"path": "<absolute-path-to-your-project>", "mode": "edit"}` 按 workspace 指定模式；修改後重啟。可用 `GCM_WORKSPACE_ROOTS` 覆寫（`;` 分隔，可加 `\|mode` 後綴） |
 | `approvalPassword` | string | `""`（停用瀏覽器同意） | 資源擁有者核准動態用戶端用的密碼；空白表示停用 Authorization Code 同意流程；非空白須 12–256 字元且至少 12 個非空白字元。可用 `GCM_APPROVAL_PASSWORD` 覆寫，不在日誌或同意頁顯示 |
 
 範例（與 `config/oauth/config.example.json` 一致；`clientId` / `clientSecret` 留空會自動產生隨機值，`approvalPassword` 留空表示停用瀏覽器同意。要啟用瀏覽器同意請自行填入長期密碼短語，**不要把填好的檔案提交到版本控制**）：
@@ -270,7 +270,7 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 3. 在 Gemini 的 Connected Apps → Custom apps 新增 `https://<你的公開網域>/mcp`，依畫面完成 Dynamic Client Registration 與 OAuth 同意頁。
 4. 瀏覽器打開同意頁時請核對 client 名稱、redirect URI、scope 與 resource，並在確認是本人發起的註冊後才輸入核准密碼按「允許」。
 
-> 把 MCP 端點公開到互聯網會擴大攻擊面。僅在需要時開啟隧道，用完立即關閉；可考慮設 `dcrEnabled:false` 關閉動態註冊。不要把 `GCM_HOST` 改成 `0.0.0.0` 直接裸奔。**沒有設定 `approvalPassword` 時瀏覽器授權流程會直接拒絕**，這是刻意的 fail-closed 行為；`GCM_APPROVAL_PASSWORD` 只應透過環境變數或受限權限的設定檔提供。
+> 把 MCP 端點公開到互聯網會擴大攻擊面。僅在需要時開啟隧道，用完立即關閉；可考慮設 `dcrEnabled:false` 關閉動態註冊。不要將 `GCM_HOST` 改為 `0.0.0.0` 並直接暴露於互聯網。**沒有設定 `approvalPassword` 時瀏覽器授權流程會直接拒絕**，這是刻意的 fail-closed 行為；`GCM_APPROVAL_PASSWORD` 只應透過環境變數或受限權限的設定檔提供。
 
 ### 方法 C：本機 MCP 客戶端 / Gemini 桌面 App
 
@@ -296,8 +296,8 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 
 ### Workspace 資料夾用法（類似 `@folder`）
 
-1. 在 `config/oauth/config.json` 設定 `"workspaceRoots": ["D:\\code\\my-project"]`（或環境變數 `GCM_WORKSPACE_ROOTS`，多個以 `;` 分隔），重啟伺服器。
-2. 在 Gemini 直接說「用 workspace 工具看 my-project 資料夾」即可，不需教學：模型會先呼叫 `workspace_roots`，再以相對路徑 `workspace_list`／`workspace_read` 瀏覽。也可以指明檔案，例如「讀 my-project 的 `src\\main.js`」。
+1. 本專案不預設任何可寫資料夾，預設 `workspaceRoots: []`、`mode: "read-only"`。使用者須在自己的本機設定檔 `config/oauth/config.json`（已列入 `.gitignore`，不得提交至版本庫）自行填寫資料夾絕對路徑與模式，或以環境變數 `GCM_WORKSPACE_ROOTS`／`GCM_MODE` 設定，然後重新啟動伺服器。例如將範例中的 `<absolute-path-to-your-project>` 替換為自己的專案路徑；需要寫入的資料夾才設定為 `"mode": "edit"`，其餘維持 `"read-only"`。
+2. 設定完成後，在 MCP 客戶端指明已設定的資料夾名稱即可：模型會先呼叫 `workspace_roots`，再以相對路徑使用 `workspace_list`／`workspace_read` 瀏覽。也可以指明檔案，例如「讀取該專案的 `src\\main.js`」。
 3. 授權以模式統一決定，不逐工具詢問：設定好 workspace 的 `mode` 即代表授權該模式內的工具。
 
 #### 授權模式（全域 `mode`，或每個 workspace 的 `mode`）
@@ -310,7 +310,7 @@ Gemini 官方提供以 **HTTPS URL** 新增自訂 MCP app 的介面；可用性�
 
 - `cwd` 不在任何 workspace 內時，以全域 `mode` 判定；全域預設 `read-only`，即未設定 workspace 的資料夾不能執行 shell。
 - 模式是授權邊界、不是沙箱：`edit` 的 shell 指令仍可用絕對路徑存取使用者帳號可及的其他檔案。危險操作保護靠三層：模式邊界、shell 工具的 `destructiveHint`（客戶端可據此彈出確認）、以及 OAuth 同意。刪除／覆寫等不可逆操作仍應由使用者確認，模型指示中已明示。
-- 範例：`"workspaceRoots": [{"path": "D:\\code\\my-project", "mode": "edit"}, {"path": "D:\\docs", "mode": "read-only"}]`，全域 `"mode": "read-only"`。
+- 範例（路徑僅為佔位符，須替換為使用者自己的絕對路徑）：`"workspaceRoots": [{"path": "<absolute-path-to-your-project>", "mode": "edit"}, {"path": "<absolute-path-to-your-documents>", "mode": "read-only"}]`，全域 `"mode": "read-only"`。
 
 不適用／限制：
 
