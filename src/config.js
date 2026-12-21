@@ -7,6 +7,33 @@ import { fileURLToPath } from 'node:url';
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const LOG_DIR = path.join(ROOT, 'logs');
 export const AUDIT_LOG = path.join(LOG_DIR, 'audit.jsonl');
+export const TELEMETRY_LOG = process.env.GCM_TELEMETRY_LOG || path.join(LOG_DIR, 'telemetry.jsonl');
+export const TELEMETRY_ENABLED = process.env.GCM_TELEMETRY !== '0';
+/** Operator-defined verification profiles (commands the server owner approved). */
+export const VERIFY_PROFILES_FILE = process.env.GCM_VERIFY_PROFILES
+  || path.join(ROOT, 'config', 'verify-profiles.json');
+/** Optional language server command for lsp_symbol, e.g. clangd. Empty disables it. */
+export const LSP_COMMAND = process.env.GCM_LSP_COMMAND || '';
+export const LSP_ARGS = (() => {
+  const raw = process.env.GCM_LSP_ARGS || '';
+  if (!raw.trim()) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((a) => typeof a === 'string')) return parsed;
+  } catch { /* fall through to whitespace split */ }
+  return raw.split(/\s+/).filter(Boolean);
+})();
+/** Operator-configured SSH hosts for remote_ssh: JSON object name -> {host,user,port,identityFile}. */
+export const SSH_HOSTS = (() => {
+  const raw = process.env.GCM_SSH_HOSTS || '';
+  if (!raw.trim()) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch { return {}; }
+})();
+/** Tool list profile: "full" (default) or "coding" (hides admin/delegation tools). */
+export const TOOL_PROFILE = (process.env.GCM_TOOL_PROFILE || 'full').toLowerCase();
 
 export const SERVER_NAME = 'gemini-computer-mcp';
 export const SERVER_VERSION = '0.3.0';
@@ -52,11 +79,30 @@ const OAUTH_CONFIG_DEFAULTS = {
   // Set a passphrase of at least 12 characters to let the resource owner approve clients
   // that were registered through Dynamic Client Registration.
   approvalPassword: '',
+  // Optional static Bearer token for headless/local MCP clients (e.g. dsh) that do not
+  // run the interactive OAuth flow. Empty keeps OAuth-only behavior unchanged.
+  // When set, must be 32-512 non-whitespace characters.
+  bearerToken: '',
   // Directories exposed to the read-only workspace tools; empty disables them.
   workspaceRoots: [],
   // Default authorization mode: read-only | edit | allow-all. Per-workspace mode overrides it.
   mode: 'read-only',
 };
+
+export const BEARER_TOKEN_MIN_LENGTH = 32;
+const BEARER_TOKEN_MAX_LENGTH = 512;
+
+function validateBearerToken(value, label) {
+  if (value === undefined) return '';
+  if (typeof value !== 'string') {
+    throw new Error(`${label} must be a string`);
+  }
+  if (value === '') return '';
+  if (value.length < BEARER_TOKEN_MIN_LENGTH || value.length > BEARER_TOKEN_MAX_LENGTH || /\s/.test(value)) {
+    throw new Error(`${label} must be empty (disables static Bearer auth) or ${BEARER_TOKEN_MIN_LENGTH}-${BEARER_TOKEN_MAX_LENGTH} non-whitespace characters`);
+  }
+  return value;
+}
 
 function generateOAuthClientCredentials() {
   return {
@@ -126,6 +172,13 @@ function normalizeOAuthConfig(raw) {
     errors.push('approvalPassword must be empty (disables browser consent) or 12-256 characters with at least 12 non-whitespace characters');
   }
 
+  let bearerToken = '';
+  try {
+    bearerToken = validateBearerToken(cfg.bearerToken, 'bearerToken');
+  } catch (err) {
+    errors.push(err.message);
+  }
+
   if (cfg.workspaceRoots !== undefined && !Array.isArray(cfg.workspaceRoots)) {
     errors.push('workspaceRoots must be an array of directory paths');
   }
@@ -161,6 +214,7 @@ function normalizeOAuthConfig(raw) {
     refreshTokenTtlSec,
     dcrEnabled: cfg.dcrEnabled,
     approvalPassword,
+    bearerToken,
     workspaceRoots,
     mode: cfg.mode,
   };
@@ -360,10 +414,21 @@ export const OAUTH_APPROVAL_PASSWORD = ENV_APPROVAL_PASSWORD !== undefined
   ? ENV_APPROVAL_PASSWORD
   : INITIAL_OAUTH_CONFIG.approvalPassword;
 
+const ENV_BEARER_TOKEN = process.env.GCM_BEARER_TOKEN;
+if (ENV_BEARER_TOKEN !== undefined) {
+  validateBearerToken(ENV_BEARER_TOKEN, 'GCM_BEARER_TOKEN');
+}
+export const BEARER_TOKEN = ENV_BEARER_TOKEN !== undefined
+  ? ENV_BEARER_TOKEN
+  : INITIAL_OAUTH_CONFIG.bearerToken;
+
 applyWorkspaceSettings(INITIAL_OAUTH_CONFIG);
 
 export const DEFAULT_CWD = process.env.GCM_DEFAULT_CWD || ROOT;
 export const MAX_OUTPUT_CHARS = positiveIntEnv('GCM_MAX_OUTPUT_CHARS', 120000, { min: 100 });
+// Per-call budget for text delivered to the model. Oversized results are stored
+// server-side and paged through with output_read. 0 disables the budget.
+export const OUTPUT_BUDGET_CHARS = positiveIntEnv('GCM_OUTPUT_BUDGET_CHARS', 24000, { min: 0 });
 export const MAX_TIMEOUT_SEC = positiveIntEnv('GCM_MAX_TIMEOUT_SEC', 600, { min: 1, max: 86400 });
 // Empty means "let wsl.exe use the user's default distribution".
 export const WSL_DEFAULT_DISTRO = process.env.GCM_WSL_DISTRO || '';
@@ -434,7 +499,10 @@ export const BINS = {
   python: firstExisting([findOnPath('python.exe')]),
   uv: firstExisting([findOnPath('uv.exe')]),
   node: process.execPath,
-  git: firstExisting([findOnPath('git.exe')]),
+  git: firstExisting([process.env.GCM_GIT, findOnPath('git.exe'), findOnPath('git')]),
+  rg: firstExisting([process.env.GCM_RG, findOnPath('rg.exe'), findOnPath('rg')]),
+  clangd: firstExisting([process.env.GCM_CLANGD, findOnPath('clangd.exe'), findOnPath('clangd')]),
+  ssh: firstExisting([process.env.GCM_SSH, findOnPath('ssh.exe'), findOnPath('ssh')]),
 };
 
 // DSH CLI is shipped inside the installed app; launch it through the app's Electron binary in Node mode.

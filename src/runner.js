@@ -7,7 +7,7 @@ import { LOG_DIR, AUDIT_LOG, MAX_OUTPUT_CHARS, BASE_CHILD_ENV } from './config.j
 const isWin = process.platform === 'win32';
 
 /** Strip server-only secret environment variables before spawning child processes. */
-const STRIPPED_ENV_RE = /^(GCM_APPROVAL_PASSWORD|GCM_CLIENT_SECRET|GCM_OAUTH_.*|OAUTH_.*)$/i;
+const STRIPPED_ENV_RE = /^(GCM_APPROVAL_PASSWORD|GCM_BEARER_TOKEN|GCM_CLIENT_SECRET|GCM_OAUTH_.*|OAUTH_.*)$/i;
 
 export function buildChildEnv(extraEnv = {}) {
   const env = {};
@@ -24,8 +24,8 @@ export function redactSecrets(value) {
   if (typeof value === 'string') {
     return value
       .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]')
-      .replace(/\b(gcm_cs_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED]')
-      .replace(/((?:password|passwd|secret|token|api[_-]?key|DEEPSEEK_API_KEY|GCM_APPROVAL_PASSWORD)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[REDACTED]');
+      .replace(/\b(gcm_cs_[A-Za-z0-9_-]{8,}|gcm_bt_[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9_]{12,}|AIza[0-9A-Za-z_-]{20,})\b/g, '[REDACTED]')
+      .replace(/((?:password|passwd|secret|token|api[_-]?key|DEEPSEEK_API_KEY|GCM_APPROVAL_PASSWORD|GCM_BEARER_TOKEN|bearerToken)\s*[:=]\s*["']?)([^\s"',;]+)/gi, '$1[REDACTED]');
   }
   if (Array.isArray(value)) return value.map(redactSecrets);
   if (value && typeof value === 'object') {

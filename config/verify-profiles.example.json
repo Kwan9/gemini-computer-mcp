@@ -1,0 +1,8 @@
+{
+  "verify": {
+    "steps": [
+      { "name": "build", "shell": "pwsh", "command": "<your-build-command>", "timeout_sec": 600 },
+      { "name": "test", "shell": "wsl", "command": "<your-test-command>", "timeout_sec": 300 }
+    ]
+  }
+}

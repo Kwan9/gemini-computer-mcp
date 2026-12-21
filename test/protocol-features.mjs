@@ -76,9 +76,11 @@ const EXPECTED_TOOLS = [
   'pwsh', 'git_bash', 'wsl', 'run_command', 'agy', 'dsh',
   'workspace_roots', 'workspace_list', 'workspace_read', 'workspace_search', 'workspace_glob',
   'workspace_write', 'workspace_patch',
+  'workspace_batch_read', 'workspace_batch_search', 'workspace_overview', 'git_diff_summary',
+  'workspace_check', 'symbol_context', 'workspace_checkpoint', 'usage_stats',
   'workspace_set_mode', 'workspace_add', 'workspace_remove',
   'job_start', 'job_list', 'job_status', 'job_output', 'job_kill', 'job_cleanup',
-  'environment_info',
+  'output_read', 'environment_info',
 ];
 
 // --- Stdio client tests ---
@@ -107,7 +109,7 @@ assert.ok(caps?.resources, 'server must declare capabilities.resources');
 assert.ok(caps?.prompts, 'server must declare capabilities.prompts');
 ok('initialize declares capabilities.resources and capabilities.prompts');
 
-// 2. All 23 tools preserved & all inputSchema/outputSchema clean
+// 2. All 49 tools preserved & all inputSchema/outputSchema clean
 const tools = (await client.listTools()).tools;
 const toolNames = tools.map((t) => t.name);
 for (const name of EXPECTED_TOOLS) assert.ok(toolNames.includes(name), `missing expected tool: ${name}`);

@@ -8,6 +8,34 @@ export const MAX_JOBS = 50;
 export const JOB_TTL_MS = 60 * 60 * 1000;
 
 const jobs = new Map();
+const completionEvents = [];
+let completionSeq = 0;
+const completionListeners = new Set();
+
+export function onJobComplete(listener) {
+  completionListeners.add(listener);
+  return () => completionListeners.delete(listener);
+}
+
+export function listJobEvents({ sinceSeq = 0 } = {}) {
+  const since = Math.max(0, Math.floor(Number(sinceSeq) || 0));
+  return { events: completionEvents.filter((e) => e.seq > since), latestSeq: completionSeq };
+}
+
+function emitCompletion(job) {
+  completionSeq += 1;
+  const event = {
+    seq: completionSeq, jobId: job.id, kind: job.kind, state: job.state,
+    exitCode: job.exitCode, durationMs: (job.finishedAt || Date.now()) - job.startedAt,
+    finishedAt: new Date(job.finishedAt || Date.now()).toISOString(),
+    commandPreview: job.commandPreview,
+  };
+  completionEvents.push(event);
+  if (completionEvents.length > 200) completionEvents.splice(0, completionEvents.length - 200);
+  for (const listener of completionListeners) {
+    try { listener(event); } catch { /* listener errors never affect jobs */ }
+  }
+}
 
 function pruneJobs() {
   const now = Date.now();
@@ -112,6 +140,7 @@ export function startJob({
     else if (job.exitCode === 0) job.state = 'completed';
     else job.state = 'failed';
     job.child = null;
+    emitCompletion(job);
 
     audit({
       tool: `job:${kind}`, event: 'job_finished', jobId: id, state: job.state,

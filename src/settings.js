@@ -10,7 +10,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { ensureOAuthConfig, updateWorkspaceSettings, OAUTH_APPROVAL_PASSWORD } from './config.js';
+import { ensureOAuthConfig, updateWorkspaceSettings, OAUTH_APPROVAL_PASSWORD, BEARER_TOKEN } from './config.js';
 
 const MODES = ['read-only', 'edit', 'allow-all'];
 const SESSION_COOKIE = 'gcm_settings_session';
@@ -130,12 +130,16 @@ function settingsPage(req, res, { saved = false, error = '' } = {}) {
   const noPassword = !OAUTH_APPROVAL_PASSWORD
     ? '<p class="notice">尚未設定 approvalPassword，因此本頁僅允許本機直連存取。建議在設定檔填入至少 12 字元的核准密碼後重新啟動。</p>'
     : '';
+  const bearerStatus = BEARER_TOKEN
+    ? `已設定（已遮罩：<code>********</code>${process.env.GCM_BEARER_TOKEN !== undefined ? '，由環境變數 GCM_BEARER_TOKEN 覆寫' : '，來自設定檔 bearerToken'}）`
+    : '未設定（僅接受 OAuth 2.1 access token）';
   return page('MCP 設定', `
 <h1>MCP 設定</h1>
 <p>管理 workspace 資料夾與授權模式。儲存後寫入本機設定檔並<strong>立即生效</strong>，無須重新啟動伺服器；亦可在 MCP 客戶端以 workspace_set_mode／workspace_add／workspace_remove 即時切換（須經使用者核准）。</p>
 ${saved ? '<p class="notice">已儲存並立即生效。</p>' : ''}
 ${error ? `<p class="error">${escapeHtml(error)}</p>` : ''}
 ${envWarning}${noPassword}
+<p class="notice">靜態 Bearer Token：${bearerStatus}。本頁不顯示或編輯 Token 明文；如需變更請修改環境變數 <code>GCM_BEARER_TOKEN</code> 或設定檔並重新啟動伺服器。</p>
 <form method="post" action="/settings">
 <input type="hidden" name="csrf" value="${csrf}">
 <label for="mode">全域預設模式</label>

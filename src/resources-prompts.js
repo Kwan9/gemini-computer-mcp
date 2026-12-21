@@ -247,6 +247,16 @@ const PROMPTS = [
     ],
   },
   {
+    name: 'precise-fix-brief',
+    description: 'Build a precise, evidence-based fix brief (exact file:line:function, current code, exact change, do-not-touch scope, verification commands) before delegating a code change.',
+    arguments: [
+      { name: 'task', description: 'The fix or change to delegate.', required: true },
+      { name: 'workspace', description: 'Optional workspace name or index from workspace_roots.', required: false },
+      { name: 'files', description: 'Optional comma-separated files already known to be involved.', required: false },
+      { name: 'verification', description: 'Optional build/test commands that prove the fix.', required: false },
+    ],
+  },
+  {
     name: 'safe-test-plan',
     description: 'Inspect a workspace test setup and propose a minimal, safe verification plan.',
     arguments: [
@@ -303,6 +313,36 @@ export function getPrompt(name, rawArgs = {}) {
         content: {
           type: 'text',
           text: `If ${wsClause} is in edit or allow-all mode, run read-only git inspection commands (git status, git diff --stat, git log -n 5 --oneline). If it is read-only, explain that shell inspection is unavailable and do not raise the mode automatically. Do not commit, push, stash, reset, or read secret files.`,
+        },
+      }],
+    };
+  }
+
+  if (name === 'precise-fix-brief') {
+    if (typeof args.task !== 'string' || args.task.trim() === '') {
+      throw new McpError(ErrorCode.InvalidParams, 'Missing required prompt argument: "task"');
+    }
+    const files = typeof args.files === 'string' && args.files.trim() ? args.files.trim() : '(inspect the workspace to identify them)';
+    const verification = typeof args.verification === 'string' && args.verification.trim()
+      ? args.verification.trim()
+      : '(identify the exact build/test commands from the project setup)';
+    return {
+      description: 'Precise fix brief for delegating a code change.',
+      messages: [{
+        role: 'user',
+        content: {
+          type: 'text',
+          text: [
+            `Prepare a precise fix brief for this task in ${wsClause}: ${args.task.trim()}`,
+            `Known files: ${files}. Verification: ${verification}.`,
+            'Inspect the code first (workspace_overview, workspace_batch_search, workspace_batch_read, symbol_context) and do not guess. The brief must contain, per change item:',
+            '1. Exact file path, line range, function signature, and the current code.',
+            '2. The exact change to make at that location, and why.',
+            '3. Files, categories and behavior that must NOT be touched.',
+            '4. The exact build/test commands that prove the fix, with expected results.',
+            '5. Any project rules that apply (read AGENTS.md/README first; run workspace_check where a profile exists).',
+            'End with a fixed report schema for the implementer: files changed with line ranges, verification commands run with exit codes, checks run with violation counts, and anything left unverified stated plainly. Do not start editing until the brief is complete.',
+          ].join('\n'),
         },
       }],
     };

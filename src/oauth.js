@@ -11,7 +11,7 @@ import crypto from 'node:crypto';
 import express from 'express';
 import {
   HOST, PORT, MCP_PATH, OAUTH_SCOPES, OAUTH_AUTH_CODE_TTL_SEC, OAUTH_DCR_ENABLED, OAUTH_PUBLIC_URL,
-  OAUTH_APPROVAL_PASSWORD,
+  OAUTH_APPROVAL_PASSWORD, BEARER_TOKEN,
 } from './config.js';
 import {
   createClient, getClient, verifyClientSecret, issueTokenSet, verifyAccessToken,
@@ -664,9 +664,23 @@ export function requireOAuth(req, res, next) {
     });
   };
 
+  const q = req.query || {};
+  if (q.access_token !== undefined || q.token !== undefined || q.bearer !== undefined || q.api_key !== undefined) {
+    return reject(401, 'invalid_token', 'Authentication required: bearer tokens are not accepted in query strings', true);
+  }
+
   if (!m) {
     return reject(401, 'invalid_token', 'Authentication required: this MCP server uses OAuth 2.1; see WWW-Authenticate resource_metadata', false);
   }
+
+  // Optional static Bearer token for headless/local clients (e.g. dsh).
+  // Compared via SHA-256 + crypto.timingSafeEqual so neither length nor prefix leaks.
+  // Same scope (mcp:tools) and workspace authorization modes still apply.
+  if (BEARER_TOKEN && safeEqualString(m[1], BEARER_TOKEN)) {
+    req.auth = { type: 'bearer', scope: OAUTH_SCOPES.join(' '), client_id: 'static-bearer' };
+    return next();
+  }
+
   const verified = verifyAccessToken(m[1]);
   if (!verified.ok) {
     return reject(401, 'invalid_token', verified.reason, true);
@@ -679,6 +693,7 @@ export function requireOAuth(req, res, next) {
     return reject(403, 'insufficient_scope', `insufficient_scope: one of ${OAUTH_SCOPES.join(' ')} is required`, true);
   }
   req.oauth = verified.record;
+  req.auth = { type: 'oauth', scope: verified.record.scope, client_id: verified.record.client_id };
   return next();
 }
 

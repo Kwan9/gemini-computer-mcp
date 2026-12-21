@@ -14,7 +14,9 @@
     "smoke": "node test/smoke.mjs",
     "smoke:stdio": "node test/stdio-smoke.mjs",
     "smoke:all": "node test/smoke.mjs --all",
-    "test": "node test/config-adjust.mjs && node test/security.mjs && node test/workspace.mjs && node test/workspace-admin.mjs && node test/settings.mjs && node test/stdio-smoke.mjs && node test/new-features.mjs && node test/upgrade-features.mjs && node test/protocol-features.mjs",
+    "test": "node test/config-adjust.mjs && node test/security.mjs && node test/bearer-auth.mjs && node test/workspace.mjs && node test/workspace-admin.mjs && node test/settings.mjs && node test/stdio-smoke.mjs && node test/new-features.mjs && node test/upgrade-features.mjs && node test/protocol-features.mjs && node test/telemetry-budget.mjs && node test/workflow-tools.mjs && node test/generic-tools.mjs && node test/tool-hints.mjs",
+    "test:telemetry": "node test/telemetry-budget.mjs",
+    "test:bearer": "node test/bearer-auth.mjs",
     "test:config": "node test/config-adjust.mjs",
     "test:security": "node test/security.mjs",
     "oauth:provision": "node src/oauth-cli.js provision",
@@ -27,7 +29,9 @@
     "test:workspace-admin": "node test/workspace-admin.mjs",
     "test:new": "node test/new-features.mjs",
     "test:upgrade": "node test/upgrade-features.mjs",
-    "test:protocol": "node test/protocol-features.mjs"
+    "test:protocol": "node test/protocol-features.mjs",
+    "test:workflow": "node test/workflow-tools.mjs",
+    "test:generic": "node test/generic-tools.mjs"
   },
   "engines": {
     "node": ">=22"

@@ -8,6 +8,7 @@
   "refreshTokenTtlSec": 2592000,
   "dcrEnabled": true,
   "approvalPassword": "",
+  "bearerToken": "",
   "workspaceRoots": [],
   "mode": "read-only"
 }

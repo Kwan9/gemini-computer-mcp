@@ -7,3 +7,4 @@ oauth-credentials.json
 oauth-token.json
 config/oauth/config.json
 config/oauth/config.json.*.tmp
+config/verify-profiles.json
