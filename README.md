@@ -635,3 +635,9 @@ npm run smoke:all       # smoke 加上 agy / dsh（需外部 CLI 與憑證）
 ## 授權
 
 專案文件與原始碼沒有內嵌任何個人密鑰或個人專屬路徑；Windows 標準安裝路徑（`Program Files`、`LOCALAPPDATA`）與 `PATH` 會自動尋找，亦可用環境變數覆寫。散布、修改與使用條款見 [LICENSE](LICENSE)（MIT License，Copyright (c) 2026 Kwan9）。
+
+## 編譯證據與派工核驗（通用）
+
+- `run_verify` profile 可在使用者本機設定檔（gitignored）定義 `artifacts` 產物路徑；工作完成時自動輸出每項產物的 `mtime`、`size` 與 `sha256` 前綴，缺項標示 `MISSING`。完成 webhook（如有設定）與 `logs/jobs.jsonl` 會帶 `EVIDENCE=PASS/FAIL`，缺產物或無雜湊證據即為 `FAIL`，不應視為完成。
+- `brief_lint` 除檢查 brief 結構外，在提供 workspace 時做機械核驗：引用 `file:line` 必須真實存在且行號在檔案範圍內、識別字必須能在工作區搜尋到、驗收 grep 會預跑並回報計數；未通過不應派工。
+- 專案專屬的產物路徑、編譯指令與規則只放在使用者本機設定檔或 profile，不寫入程式碼或本文件；預設不設定任何可寫資料夾，由使用者在設定頁自行加入 roots 與 modes。

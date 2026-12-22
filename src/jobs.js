@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { MAX_OUTPUT_CHARS } from './config.js';
+import fs from 'node:fs';
+import path from 'node:path';
 import { killTree, audit, buildChildEnv, createCappedBuffer } from './runner.js';
 
 export const MAX_JOBS = 50;
@@ -22,6 +24,21 @@ export function listJobEvents({ sinceSeq = 0 } = {}) {
   return { events: completionEvents.filter((e) => e.seq > since), latestSeq: completionSeq };
 }
 
+function jobWebhook(job, event) {
+  try {
+    if (!String(job.commandPreview || '').startsWith('run_verify/')) return;
+    const cfgPath = path.join(process.cwd(), 'config', 'job-webhook.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const out = `${job.stdoutBuf?.toString() || ''}\n${job.stderrBuf?.toString() || ''}`;
+    const artifacts = out.split(/\r?\n/).filter((l) => l.includes('[artifacts]') || l.includes('sha256=') || l.startsWith('MISSING ')).slice(-10);
+    const missing = artifacts.filter((l) => l.startsWith('MISSING ')).length;
+    const hasSha = artifacts.some((l) => l.includes('sha256='));
+    const verdict = (!hasSha || missing > 0) ? `EVIDENCE=FAIL missing=${missing} sha=${hasSha ? 'yes' : 'no'}` : 'EVIDENCE=PASS';
+    const text = `@SamChong_bot [compile-auto] ${event.commandPreview} state=${event.state} exit=${event.exitCode} duration_s=${Math.round(event.durationMs/1000)} job=${event.jobId} ${verdict}${artifacts.length ? '\n' + artifacts.join('\n') : '\n[artifacts] none'}`;
+    fetch(cfg.url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-pilot-secret': cfg.secret }, body: JSON.stringify({ chat_id: cfg.chat_id, text, client_msg_id: `job-${event.jobId}` }) }).catch(() => {});
+  } catch { /* webhook never affects jobs */ }
+}
+
 function emitCompletion(job) {
   completionSeq += 1;
   const event = {
@@ -32,6 +49,8 @@ function emitCompletion(job) {
   };
   completionEvents.push(event);
   if (completionEvents.length > 200) completionEvents.splice(0, completionEvents.length - 200);
+  jobWebhook(job, event);
+  try { fs.mkdirSync(path.join(process.cwd(), 'logs'), { recursive: true }); fs.appendFileSync(path.join(process.cwd(), 'logs', 'jobs.jsonl'), JSON.stringify({ ...event, artifacts: (() => { const lines = (`${job.stdoutBuf?.toString() || ''}\n${job.stderrBuf?.toString() || ''}`).split(/\r?\n/).filter((l) => l.includes('sha256=') || l.startsWith('MISSING ')).slice(-10); return lines; })(), evidence: (() => { const out2 = `${job.stdoutBuf?.toString() || ''}\n${job.stderrBuf?.toString() || ''}`; const miss = out2.split(/\r?\n/).filter((l) => l.startsWith('MISSING ')).length; const sha = out2.includes('sha256='); return String(job.commandPreview || '').startsWith('run_verify/') ? ((!sha || miss > 0) ? 'FAIL' : 'PASS') : 'n/a'; })() }) + '\n'); } catch {}
   for (const listener of completionListeners) {
     try { listener(event); } catch { /* listener errors never affect jobs */ }
   }
@@ -53,6 +72,50 @@ function pruneJobs() {
       jobs.delete(j.id);
     }
   }
+}
+
+function parseProgress(job) {
+  const text = (job.stdoutBuf.toString() + '\n' + job.stderrBuf.toString()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+  const percents = [...text.matchAll(/<[-=]+>\s*(\d{1,3})%/g)].map((m) => Number(m[1])).filter((n) => n >= 0 && n <= 100);
+  const tasks = [...text.matchAll(/^> Task :(\S+)/gm)].map((m) => m[1]);
+  const lines = text.split(/\r?\n|\r/).map((l) => l.trim()).filter(Boolean);
+  const preview = String(job.commandPreview || '');
+  const projectOutputs = (text.match(/->\s+\S+\.(dll|exe|lib|so)\b/g) || []).length;
+  const linkLines = (text.match(/\b(Linking|linking)\b/g) || []).length;
+  const compileUnits = (text.match(/\.(cpp|cxx|cc|c)\b/g) || []).length;
+  let total = null;
+  if (/Servers\.sln/.test(preview)) total = 6;
+  else if (/MHClient\.sln/.test(preview)) total = 1;
+  else if (/BuildServer\.sh all/.test(preview)) total = 7;
+  else if (/BuildServer\.sh libs/.test(preview)) total = 4;
+  const doneUnits = Math.max(projectOutputs, linkLines);
+  let estimatedPercent = null;
+  let estimateBasis = null;
+  if (/BUILD SUCCESSFUL|Build succeeded/.test(text) || job.state === 'completed') {
+    estimatedPercent = 100; estimateBasis = 'completed';
+  } else if (total && doneUnits > 0) {
+    estimatedPercent = Math.min(95, Math.round((doneUnits / total) * 100));
+    estimateBasis = `outputs ${doneUnits}/${total}`;
+  } else if (linkLines > 0) {
+    estimatedPercent = 90; estimateBasis = 'linking';
+  } else if (tasks.length > 0) {
+    estimatedPercent = Math.min(95, Math.round(tasks.length / 2));
+    estimateBasis = `gradle tasks ${tasks.length} (est)`;
+  } else if (compileUnits > 0 && !/build_apk|gradle/i.test(preview)) {
+    estimatedPercent = Math.min(85, compileUnits);
+    estimateBasis = `compile units ${compileUnits} (rough)`;
+  }
+  return {
+    percent: percents.length ? percents[percents.length - 1] : estimatedPercent,
+    estimated: !percents.length && estimatedPercent !== null,
+    estimateBasis,
+    compileUnits,
+    projectOutputs,
+    lastTask: tasks.length ? tasks[tasks.length - 1] : null,
+    taskCount: tasks.length,
+    lastLine: (lines.filter((l) => !/WARNING|^-+$/.test(l)).slice(-1)[0] || '').slice(0, 200) || null,
+    lastOutputAt: job.lastOutputAt ? new Date(job.lastOutputAt).toISOString() : null,
+  };
 }
 
 function snapshot(job) {
@@ -82,6 +145,7 @@ function snapshot(job) {
     stderrTruncated: job.stderrBuf.truncated,
     stdout,
     stderr,
+    progress: parseProgress(job),
   };
 }
 
@@ -161,8 +225,8 @@ export function startJob({
   }, Math.max(1000, timeoutMs));
   if (typeof job.timeoutTimer.unref === 'function') job.timeoutTimer.unref();
 
-  child.stdout.on('data', (chunk) => job.stdoutBuf.append(stdoutDecoder.write(chunk)));
-  child.stderr.on('data', (chunk) => job.stderrBuf.append(stderrDecoder.write(chunk)));
+  child.stdout.on('data', (chunk) => { job.lastOutputAt = Date.now(); job.stdoutBuf.append(stdoutDecoder.write(chunk)); });
+  child.stderr.on('data', (chunk) => { job.lastOutputAt = Date.now(); job.stderrBuf.append(stderrDecoder.write(chunk)); });
   child.on('error', (err) => {
     job.spawnError = String(err && err.message ? err.message : err);
     finish();
@@ -234,6 +298,7 @@ export function getJobOutput(id, { stream = 'both', offset = 0, maxChars = 60000
     stdoutTotal: job.stdoutBuf.total, stderrTotal: job.stderrBuf.total,
     stdoutRetained: stdoutFull.length, stderrRetained: stderrFull.length,
     stdoutTruncated: job.stdoutBuf.truncated, stderrTruncated: job.stderrBuf.truncated,
+    progress: parseProgress(job),
   };
   if (stream === 'stdout') {
     const s = sliceStream(stdoutFull, limit);

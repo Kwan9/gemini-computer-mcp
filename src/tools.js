@@ -1222,6 +1222,7 @@ function formatJobSummary(job) {
     `finished_at: ${job.finishedAt || 'running'}`,
     `stdout_chars: ${job.stdoutChars}${job.stdoutTruncated ? ' (truncated)' : ''}`,
     `stderr_chars: ${job.stderrChars}${job.stderrTruncated ? ' (truncated)' : ''}`,
+    progressLine(job.progress),
   ];
   if (job.spawnError) lines.push(`spawn_error: ${job.spawnError}`);
   if ((job.kind === 'agy' || job.kind === 'dsh') && job.state !== 'running' && job.state !== 'completed') {
@@ -1319,6 +1320,11 @@ function jobCleanupTool(args) {
   };
 }
 
+function progressLine(progress) {
+  if (!progress) return 'progress: percent=null';
+  return `progress: percent=${progress.percent ?? 'null'}${progress.estimated ? ' (estimated)' : ''} basis=${progress.estimateBasis || '-'} compile_units=${progress.compileUnits ?? 0} project_outputs=${progress.projectOutputs ?? 0} last_task=${progress.lastTask || '-'} last_output_at=${progress.lastOutputAt || '-'} last_line=${progress.lastLine || '-'}`;
+}
+
 function jobOutputTool(args) {
   const jobId = requireString(args, 'job_id').trim();
   const stream = optionalString(args, 'stream') || 'both';
@@ -1348,8 +1354,11 @@ function jobOutputTool(args) {
       text: [
         `job_id: ${out.id}  kind=${out.kind}  state=${out.state}  summary=true`,
         `stdout_total: ${out.stdoutTotal}${out.stdoutTruncated ? ' (truncated)' : ''}  stderr_total: ${out.stderrTotal}${out.stderrTruncated ? ' (truncated)' : ''}`,
+        progressLine(out.progress),
         `--- error/warning lines (${errorLines.length}) ---`,
         ...(errorLines.length ? errorLines : ['(none found)']),
+        '--- artifacts ---',
+        ...(allLines.filter((l) => l.includes('[artifacts]') || l.includes('sha256=') || l.startsWith('MISSING ')).slice(-20).length ? allLines.filter((l) => l.includes('[artifacts]') || l.includes('sha256=') || l.startsWith('MISSING ')).slice(-20) : ['(none in output)']),
         '--- last 20 non-empty lines ---',
         ...(tailLines.length ? tailLines : ['(no output)']),
         'Use job_output without summary (offset/tail/max_chars) or output_read for full output.',
@@ -1360,6 +1369,7 @@ function jobOutputTool(args) {
   const lines = [
     `job_id: ${out.id}  kind=${out.kind}  state=${out.state}  stream=${out.stream}${tail ? '  tail=true' : `  offset=${out.offset}`}`,
     `stdout_total: ${out.stdoutTotal}${out.stdoutTruncated ? ' (truncated)' : ''}  stderr_total: ${out.stderrTotal}${out.stderrTruncated ? ' (truncated)' : ''}`,
+    progressLine(out.progress),
   ];
   if (stream === 'stdout') {
     lines.push(`next_offset: ${out.nextOffset}  has_more: ${out.hasMore}`, '--- stdout ---', out.stdout || '(empty)');
@@ -2041,6 +2051,17 @@ function loadVerifyProfiles() {
   return parsed;
 }
 
+function artifactSuffix(profile, shell) {
+  const artifacts = Array.isArray(profile?.artifacts) ? profile.artifacts.filter((a) => typeof a === 'string' && a) : [];
+  if (!artifacts.length) return '';
+  if (shell === 'wsl' || shell === 'gitbash') {
+    const list = artifacts.map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(' ');
+    return `; __ec=$?; echo '[artifacts]'; for __f in ${list}; do if [ -f "$__f" ]; then echo "$__f mtime=$(stat -c '%y' "$__f" | cut -c1-19) size=$(stat -c '%s' "$__f") sha256=$(sha256sum "$__f" | cut -c1-16)"; else echo "MISSING $__f"; fi; done; exit $__ec`;
+  }
+  const list = artifacts.map((a) => `'${a.replace(/'/g, "''")}'`).join(',');
+  return `; $global:__ec=$LASTEXITCODE; Write-Output '[artifacts]'; foreach ($__f in @(${list})) { if (Test-Path $__f) { $__i=Get-Item $__f; $__h=(Get-FileHash $__f -Algorithm SHA256).Hash.Substring(0,16); Write-Output ("{0} mtime={1} size={2} sha256={3}" -f $__f,$__i.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'),$__i.Length,$__h) } else { Write-Output "MISSING $__f" } }; exit $global:__ec`;
+}
+
 async function runVerify(args, context) {
   const profiles = loadVerifyProfiles();
   const names = Object.keys(profiles);
@@ -2069,7 +2090,7 @@ async function runVerify(args, context) {
     if (!['pwsh', 'gitbash', 'wsl'].includes(shell)) throw new Error(`verify step has invalid shell: ${shell}`);
     if (typeof spec.command !== 'string' || !spec.command.trim()) throw new Error('verify step is missing a command');
     const cwd = spec.cwd ? resolveWorkspacePath(root, spec.cwd).real : root.real;
-    const invocation = buildInvocation(shell, { command: spec.command, distro: spec.distro });
+    const invocation = buildInvocation(shell, { command: spec.command + artifactSuffix(profile, shell), distro: spec.distro });
     if (invocation.error) throw new Error(`verify step: ${invocation.error}`);
     const timeoutSec = clampTimeout(spec.timeout_sec, 300, MAX_TIMEOUT_SEC);
     const job = startJob({
@@ -2095,7 +2116,7 @@ async function runVerify(args, context) {
       throw new Error(`verify step "${name}" is missing a command`);
     }
     const cwd = spec.cwd ? resolveWorkspacePath(root, spec.cwd).real : root.real;
-    const invocation = buildInvocation(shell, { command: spec.command, distro: spec.distro });
+    const invocation = buildInvocation(shell, { command: spec.command + artifactSuffix(profile, shell), distro: spec.distro });
     if (invocation.error) throw new Error(`verify step "${name}": ${invocation.error}`);
     const timeoutSec = clampTimeout(spec.timeout_sec, 300, MAX_TIMEOUT_SEC);
     const result = await runWithProgress(`verify ${name}`, context?.onProgress, () => runProcess({
@@ -2108,6 +2129,7 @@ async function runVerify(args, context) {
     const status = result.ok ? 'OK' : result.timedOut ? 'TIMED OUT' : result.cancelled ? 'CANCELLED' : 'FAILED';
     lines.push(`--- ${name} [${shell}] status=${status} exit_code=${result.exitCode ?? 'null'} duration_ms=${result.durationMs} errors=${errors.length} ---`);
     lines.push(...errors);
+    lines.push(...combined.split(/\r?\n/).filter((l) => l.includes('[artifacts]') || l.includes('sha256=') || l.startsWith('MISSING ')).slice(-30));
     if (!result.ok) {
       failed += 1;
       const tail = combined.split(/\r?\n/).filter((l) => l.trim() !== '').slice(-15);
@@ -3707,13 +3729,51 @@ function briefLint(args) {
     { label: 'verification commands', ok: /npm|cmake|msbuild|dotnet|cargo|pytest|build|test|編譯|驗證/i.test(text), hint: 'give exact build/test commands that prove the fix' },
     { label: 'report format', ok: /report|報告|回報/i.test(text), hint: 'state the required report format (files changed, exit codes, unverified)' },
   ];
+  const mech = [];
+  let root = null;
+  const wsArg = optionalString(args, 'workspace');
+  try { root = wsArg ? selectWorkspace(wsArg) : null; } catch { root = null; }
+  if (root && root.exists) {
+    mech.push({ label: 'header literal gemini-computer-mcp', ok: text.includes('gemini-computer-mcp'), detail: text.includes('gemini-computer-mcp') ? 'present' : 'missing' });
+    const refs = [...text.matchAll(/([\w./\\[\]-]+\.(?:cpp|hpp|c|h|cc|js|ts|py|md|json|bat|ps1)):(\d+)(?:\s*[-–]\s*(\d+))?/gi)].slice(0, 60);
+    const seen = new Set();
+    for (const m of refs) {
+      const key = `${m[1]}:${m[2]}`;
+      if (seen.has(key)) continue; seen.add(key);
+      try {
+        const { real } = resolveWorkspacePath(root, m[1].replace(/\\/g, '/'));
+        const lines = fs.readFileSync(real, 'utf8').split(/\r?\n/).length;
+        const ln = Number(m[2]);
+        mech.push({ label: `file:line ${m[1]}:${ln}`, ok: ln >= 1 && ln <= lines, detail: `lines=${lines}` });
+      } catch (e) { mech.push({ label: `file:line ${m[1]}:${m[2]}`, ok: false, detail: String(e.message || e).slice(0, 120) }); }
+    }
+    const idents = [...new Set([...text.matchAll(/\b([A-Za-z_][A-Za-z0-9_]{5,})\s*\(/g)].map((m) => m[1]))].slice(0, 20);
+    for (const id of idents) {
+      if (!BINS.rg) break;
+      const res = spawnSync(BINS.rg, ['-l', '--max-count', '1', '-F', id, root.real], { encoding: 'utf8', timeout: 15000 });
+      const count = (res.stdout || '').split(/\r?\n/).filter(Boolean).length;
+      mech.push({ label: `identifier ${id}`, ok: count > 0, detail: `files>=${count}` });
+    }
+    const greps = [...text.matchAll(/grep[^\n`]*?["']([^"'\n]{2,80})["']/gi)].slice(0, 10);
+    for (const g of greps) {
+      if (!BINS.rg) break;
+      const res = spawnSync(BINS.rg, ['-c', '-F', g[1], root.real], { encoding: 'utf8', timeout: 15000 });
+      const total = (res.stdout || '').split(/\r?\n/).reduce((a, l) => a + (Number(l.split(':').pop()) || 0), 0);
+      mech.push({ label: `acceptance grep "${g[1]}"`, ok: true, detail: `pre-run count=${total}` });
+    }
+  } else {
+    mech.push({ label: 'header literal gemini-computer-mcp', ok: true, detail: text.includes('gemini-computer-mcp') ? 'present' : 'missing (strict when workspace given)' });
+  }
   const missing = checks.filter((check) => !check.ok);
+  const mechFail = mech.filter((m) => !m.ok);
+  const precise = missing.length === 0 && mechFail.length === 0;
   return {
     text: [
-      `[brief_lint] score=${checks.length - missing.length}/${checks.length} precise=${missing.length === 0}`,
+      `[brief_lint] score=${checks.length - missing.length}/${checks.length} mechanical=${mech.length - mechFail.length}/${mech.length} precise=${precise}`,
       ...checks.map((check) => `  ${check.ok ? 'OK  ' : 'MISS'} ${check.label}${check.ok ? '' : ` — ${check.hint}`}`),
+      ...mech.map((m) => `  ${m.ok ? 'OK  ' : 'FAIL'} ${m.label} ${m.detail}`),
     ].join('\n'),
-    isError: missing.length > 0,
+    isError: !precise,
   };
 }
 
@@ -5181,7 +5241,7 @@ const ALL_TOOLS = [
       'Lint a task brief/prompt for the elements precise dispatch needs: concrete file path, line numbers, function/symbol, current code quoted, exact change, do-not-touch scope, verification commands, report format. Returns score and what is missing.',
     inputSchema: {
       type: 'object',
-      properties: { text: { type: 'string', description: 'The brief/prompt text to check.' } },
+      properties: { text: { type: 'string', description: 'The brief/prompt text to check.' }, workspace: { type: 'string', description: 'Optional workspace root name/path for mechanical file:line, identifier and grep checks.' } },
       required: ['text'],
     },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

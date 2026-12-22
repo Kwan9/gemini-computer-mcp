@@ -8,3 +8,6 @@ oauth-token.json
 config/oauth/config.json
 config/oauth/config.json.*.tmp
 config/verify-profiles.json
+config/job-webhook.json
+config/dsh/
+*.bak-*
